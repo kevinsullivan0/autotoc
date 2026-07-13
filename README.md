@@ -182,6 +182,12 @@ The Python prototype and validation utilities are included in the repository
 but are not runtime dependencies. They preserve the research history, behavioral
 oracle, evaluators, and regression tooling used to develop the Rust CLI.
 
+## How it works
+
+[`docs/how-it-works.md`](docs/how-it-works.md) describes the complete backend:
+PDFium/Poppler extraction, geometry-based reading order, document-wide heading
+inference, policy selection, OCR handling, and safe outline writing.
+
 ## Agent skill template
 
 [`contrib/skills/autotoc/SKILL.md`](contrib/skills/autotoc/SKILL.md) is an
@@ -199,6 +205,13 @@ license and bundled third-party notices, and license/notice files for every
 linked Cargo crate.
 `scripts/collect_rust_licenses.py` regenerates the target-specific Rust license
 bundle and fails when a linked dependency has no discoverable notice file.
+
+The historical [`reference/autotoc`](reference/autotoc) script is original
+wrapper code retained for context. It invokes the separately installed
+[`pdf.tocgen`](https://github.com/Krasjet/pdf.tocgen) command-line program but
+does not contain, link, or distribute that program. `pdf.tocgen` is licensed
+under GPL-3.0-or-later and is not a dependency of the Rust implementation or its
+installer.
 
 ## Development acknowledgment
 
