@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autotoc.local/schema/autotoc-ir-v1.schema.json",
+  "title": "AutoTOC Intermediate Representation v1",
+  "type": "object",
+  "required": ["schema_version", "pdf", "pages", "line_count", "policy", "policy_options", "page_roles", "page_templates", "regions", "words", "style_runs", "multiline_blocks", "candidates", "raw_candidates", "review", "performance"],
+  "properties": {
+    "schema_version": {"const": "autotoc-ir-v1"},
+    "pdf": {"type": "string"},
+    "pages": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 1}], "minItems": 2, "maxItems": 2},
+    "line_count": {"type": "integer", "minimum": 0},
+    "policy": {"enum": ["minimal", "publisher", "detailed", "custom"]},
+    "policy_options": {
+      "type": "object",
+      "required": ["max_depth", "include_title", "include_abstract", "include_contents", "include_references", "include_appendix_details", "include_unnumbered"],
+      "properties": {
+        "max_depth": {"type": ["integer", "null"], "minimum": 1}, "include_title": {"type": "boolean"}, "include_abstract": {"type": "boolean"}, "include_contents": {"type": "boolean"}, "include_references": {"type": "boolean"}, "include_appendix_details": {"type": "boolean"}, "include_unnumbered": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "policy_report": {"type": "object"},
+    "page_roles": {"type": "object", "additionalProperties": {"enum": ["body", "toc"]}},
+    "page_templates": {"type": "object", "additionalProperties": {"enum": ["chapter_opening", "left_body", "right_body"]}},
+    "page_inspections": {"type": "array", "items": {"$ref": "#/$defs/page_inspection"}},
+    "ocr_plan": {
+      "type": "object",
+      "required": ["mode", "status", "target_pages", "estimated_page_count", "command_preview", "executed"],
+      "properties": {
+        "mode": {"enum": ["auto", "never", "force"]}, "status": {"enum": ["recommended", "disabled", "not_needed"]},
+        "target_pages": {"type": "array", "items": {"type": "integer", "minimum": 1}}, "estimated_page_count": {"type": "integer", "minimum": 0},
+        "command_preview": {"type": "array", "items": {"type": "string"}}, "executed": {"const": false}
+      },
+      "additionalProperties": false
+    },
+    "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+    "words": {"type": "array", "items": {"$ref": "#/$defs/word"}},
+    "style_runs": {"type": "array", "items": {"$ref": "#/$defs/style_run"}},
+    "multiline_blocks": {"type": "array", "items": {"$ref": "#/$defs/multiline_block"}},
+    "candidates": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+    "raw_candidates": {"type": "array", "items": {"$ref": "#/$defs/line"}},
+    "review": {"type": "array", "items": {"$ref": "#/$defs/review"}},
+    "review_decisions": {"type": "object", "additionalProperties": {"type": "object"}},
+    "performance": {
+      "type": "object",
+      "required": ["runtime_seconds", "peak_memory_mb"],
+      "properties": {"runtime_seconds": {"type": "number", "minimum": 0}, "peak_memory_mb": {"type": "number", "minimum": 0}},
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "region": {
+      "type": "object",
+      "required": ["page", "region_id", "column_id", "x0", "x1", "top", "bottom", "kind"],
+      "properties": {
+        "page": {"type": "integer", "minimum": 1}, "region_id": {"type": "integer", "minimum": 0}, "column_id": {"type": "integer", "minimum": 0},
+        "x0": {"type": "number"}, "x1": {"type": "number"}, "top": {"type": "number"}, "bottom": {"type": "number"}, "kind": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "page_inspection": {
+      "type": "object",
+      "required": ["page", "text_character_count", "selectable_text_density", "image_coverage", "corrupted_text_ratio", "extraction_mode"],
+      "properties": {
+        "page": {"type": "integer", "minimum": 1}, "text_character_count": {"type": "integer", "minimum": 0}, "selectable_text_density": {"type": "number", "minimum": 0},
+        "image_coverage": {"type": "number", "minimum": 0, "maximum": 1}, "corrupted_text_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "extraction_mode": {"enum": ["digital", "ocr-layer", "image-only", "mixed"]}
+      },
+      "additionalProperties": false
+    },
+    "word": {
+      "type": "object",
+      "required": ["word_id", "line_id", "page", "text", "x0", "x1", "top", "bottom", "font", "size"],
+      "properties": {
+        "word_id": {"type": "string"}, "line_id": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "text": {"type": "string"},
+        "x0": {"type": "number"}, "x1": {"type": "number"}, "top": {"type": "number"}, "bottom": {"type": "number"}, "font": {"type": "string"}, "size": {"type": "number"}
+      },
+      "additionalProperties": false
+    },
+    "style_run": {
+      "type": "object",
+      "required": ["run_id", "line_id", "page", "text", "font", "size", "source_word_ids"],
+      "properties": {
+        "run_id": {"type": "string"}, "line_id": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "text": {"type": "string"}, "font": {"type": "string"}, "size": {"type": "number"}, "source_word_ids": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    },
+    "multiline_block": {
+      "type": "object",
+      "required": ["block_id", "page", "text", "source_line_ids", "x0", "x1", "top", "bottom"],
+      "properties": {
+        "block_id": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "text": {"type": "string"}, "source_line_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "x0": {"type": "number"}, "x1": {"type": "number"}, "top": {"type": "number"}, "bottom": {"type": "number"}
+      },
+      "additionalProperties": false
+    },
+    "line": {
+      "type": "object",
+      "required": ["page", "text", "x0", "x1", "top", "bottom", "page_width", "page_height", "font", "size", "char_count", "style_key", "cluster_count", "repeated_furniture", "region_id", "column_id", "reading_order", "extraction_mode", "role", "role_scores", "confidence", "confidence_tier", "score", "reasons", "line_id", "source_word_ids", "source_line_ids", "page_template", "hierarchy_alternatives", "hierarchy_confidence"],
+      "properties": {
+        "page": {"type": "integer", "minimum": 1}, "text": {"type": "string"},
+        "x0": {"type": "number"}, "x1": {"type": "number"}, "top": {"type": "number"}, "bottom": {"type": "number"}, "page_width": {"type": "number"}, "page_height": {"type": "number"},
+        "font": {"type": "string"}, "size": {"type": "number"}, "char_count": {"type": "integer", "minimum": 0}, "style_key": {"type": "string"}, "cluster_count": {"type": "integer", "minimum": 0},
+        "gap_above": {"type": ["number", "null"]}, "gap_below": {"type": ["number", "null"]}, "repeated_furniture": {"type": "boolean"},
+        "region_id": {"type": "integer", "minimum": 0}, "column_id": {"type": "integer", "minimum": 0}, "reading_order": {"type": "integer", "minimum": 0},
+        "extraction_mode": {"enum": ["digital", "ocr-layer", "image-only", "mixed"]}, "ocr_confidence": {"type": ["number", "null"]},
+        "role": {"type": "string"}, "role_scores": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}, "confidence_tier": {"enum": ["high", "medium", "low"]},
+        "score": {"type": "number"}, "level": {"type": ["integer", "null"], "minimum": 1}, "reasons": {"type": "array", "items": {"type": "string"}},
+        "line_id": {"type": "string"}, "source_word_ids": {"type": "array", "items": {"type": "string"}}, "source_line_ids": {"type": "array", "items": {"type": "string"}}, "page_template": {"enum": ["chapter_opening", "left_body", "right_body"]},
+        "hierarchy_alternatives": {"type": "array", "items": {"type": "integer", "minimum": 1}}, "hierarchy_confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      },
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "required": ["decision", "text", "page", "level", "confidence", "confidence_tier", "role", "policies", "evidence"],
+      "properties": {
+        "decision": {"enum": ["accepted", "rejected"]}, "text": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "level": {"type": ["integer", "null"], "minimum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}, "confidence_tier": {"enum": ["high", "medium", "low"]}, "role": {"type": "string"},
+        "policies": {"type": "array", "items": {"enum": ["minimal", "publisher", "detailed"]}}, "evidence": {"type": "array", "items": {"type": "string"}},
+        "rejection_reasons": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    }
+  }
+}

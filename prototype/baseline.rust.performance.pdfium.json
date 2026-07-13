@@ -1,0 +1,48 @@
+{
+  "schema_version": "autotoc-rust-performance-v1",
+  "backend": "pdfium",
+  "results": [
+    {
+      "name": "synthetic_printed_toc",
+      "pages": "1-10",
+      "runs": [
+        {
+          "seconds": 0.38465154300502036,
+          "peak_rss_mib": 0.0078125
+        },
+        {
+          "seconds": 0.05266031899373047,
+          "peak_rss_mib": 1.80078125
+        },
+        {
+          "seconds": 0.056244924999191426,
+          "peak_rss_mib": 1.80078125
+        }
+      ],
+      "median_seconds": 0.0562,
+      "median_peak_rss_mib": 1.8,
+      "max_peak_rss_mib": 1.8
+    },
+    {
+      "name": "real_mckenzie",
+      "pages": "1-30",
+      "runs": [
+        {
+          "seconds": 0.45579360899864696,
+          "peak_rss_mib": 14.9296875
+        },
+        {
+          "seconds": 0.46234652499697404,
+          "peak_rss_mib": 13.671875
+        },
+        {
+          "seconds": 0.41881482099415734,
+          "peak_rss_mib": 14.8203125
+        }
+      ],
+      "median_seconds": 0.4558,
+      "median_peak_rss_mib": 14.82,
+      "max_peak_rss_mib": 14.93
+    }
+  ]
+}

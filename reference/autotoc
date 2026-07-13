@@ -1,0 +1,380 @@
+#!/bin/bash
+
+# Colors for nicer output
+BOLD=$(tput bold)
+GREEN=$(tput setaf 2)
+RED=$(tput setaf 1)
+CYAN=$(tput setaf 6)
+YELLOW=$(tput setaf 3)
+RESET=$(tput sgr0)
+
+# --- 0. CLEANUP TRAP ---
+# Automatically runs on exit or Ctrl+C to keep directory clean
+RECIPE="recipe.toml"
+TOC_FILE="toc_index.txt"
+
+cleanup() {
+    # -f ensures no error if files don't exist
+    rm -f "$RECIPE" "$RECIPE.bak" "$TOC_FILE"
+}
+trap cleanup EXIT
+
+# --- 1. HELP & ARGUMENT PARSING ---
+
+show_help() {
+    cat << EOF
+${BOLD}NAME${RESET}
+    autotoc - Interactive Table of Contents Generator for PDFs
+
+${BOLD}SYNOPSIS${RESET}
+    autotoc [FILE]
+    autotoc [-h | --help]
+
+${BOLD}DESCRIPTION${RESET}
+    Wrapper for 'pdf.tocgen' to easily create nested bookmarks for academic PDFs.
+    It uses an interactive menu to "learn" heading styles (Chapters, Sections)
+    from specific pages and injects a Table of Contents into the file.
+    
+    Generates output file: [filename]_tagged.pdf
+
+${BOLD}PREREQUISITES${RESET}
+    Requires 'pdf.tocgen'. Install via uv:
+    ${YELLOW}uv tool install pdf.tocgen${RESET}
+
+${BOLD}WORKFLOW${RESET}
+    1. Run: ${GREEN}autotoc my_textbook.pdf${RESET}
+    2. Select Option 1 to add a "Level 1" rule (e.g., Chapter Title).
+       - You will need a Page Number and a Keyword from that title.
+    3. Repeat for "Level 2" (Section), etc.
+    4. Select Option 4 to generate the final PDF (saved as _tagged.pdf).
+
+EOF
+    exit 0
+}
+
+# If no args OR help flag is passed, show help
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
+    show_help
+fi
+
+PDF=$1
+
+# --- 2. PRE-FLIGHT CHECKS ---
+
+if [ ! -f "$PDF" ]; then
+    echo "${RED}Error: File '$PDF' not found.${RESET}"
+    echo "Run 'autotoc --help' for usage."
+    exit 1
+fi
+
+if ! command -v pdfxmeta &> /dev/null || ! command -v pdftocgen &> /dev/null; then
+    echo "${RED}Error: pdf.tocgen tools (pdfxmeta, pdftocgen) not found.${RESET}"
+    echo "Please ensure you installed them via uv:"
+    echo "  uv tool install pdf.tocgen"
+    exit 1
+fi
+
+# --- 3. CORE FUNCTIONS ---
+
+print_header() {
+    clear
+    echo "${BOLD}=== PDF ToC Generator (via pdf.tocgen) ===${RESET}"
+    echo "Working File: $PDF"
+    echo "------------------------------------------"
+}
+
+show_current_recipe() {
+    if [ -s "$RECIPE" ]; then
+        echo "${GREEN}Current Recipe Rules:${RESET}"
+        # grep the level numbers and sort them
+        grep "level =" "$RECIPE" | sort | uniq -c | while read count _ level; do
+            echo "   • Defined Level $level ($count rule(s))"
+        done
+    else
+        echo "${RED}Recipe is empty.${RESET}"
+    fi
+    echo "------------------------------------------"
+}
+
+add_dynamic_level() {
+    # Backup recipe before modification
+    cp "$RECIPE" "$RECIPE.bak"
+
+    echo "You are about to define a heading style."
+    echo "Open your PDF, find a page with the heading you want, and pick a unique word."
+    echo ""
+    read -p "${BOLD}Enter Page Number${RESET}: " pagenum
+    read -p "${BOLD}Enter Keyword/Phrase${RESET} (case-sensitive text in the title): " keyword
+    read -p "${BOLD}Assign to Hierarchy Level${RESET} (e.g., 1 for Chapter, 2 for Section): " level_num
+
+    # Sanitize keyword for regex: replace spaces with \s+ to handle variable whitespace
+    sanitized_keyword=$(echo "$keyword" | sed 's/ /\\s+/g')
+
+    echo ""
+    echo "Scanning Page $pagenum for '$keyword'..."
+    
+    # Capture metadata
+    # Use -a to generate a valid TOML heading filter
+    RAW_DATA=$(pdfxmeta -p "$pagenum" -a "$level_num" "$PDF" "$sanitized_keyword")
+
+    if [[ -z "$RAW_DATA" || "$RAW_DATA" != *"[[heading]]"* ]]; then
+        echo "${RED}No matching text found or error occurred!${RESET}"
+        echo "Output from pdfxmeta:"
+        echo "$RAW_DATA"
+        read -p "Press Enter to continue..."
+        return
+    fi
+
+    echo "${GREEN}Found Font Style:${RESET}"
+    echo "$RAW_DATA"
+    echo ""
+
+    # --- Fuzzy Matching Options ---
+    # Extract current font size (exclude tolerance or commented lines)
+    current_size=$(echo "$RAW_DATA" | grep "^\s*font.size =" | head -n 1 | awk -F'=' '{print $2}' | tr -d ' ')
+    
+    if [ ! -z "$current_size" ]; then
+        echo "${CYAN}Detected Font Size: $current_size${RESET}"
+        echo "Select Specificity for this rule:"
+        echo "  1. Exact Match ($current_size) [Default]"
+        val_1dec=$(printf "%.1f" "$current_size")
+        echo "  2. Round to 1 decimal ($val_1dec)"
+        val_int=$(printf "%.0f" "$current_size")
+        echo "  3. Round to integer ($val_int)"
+        echo "  4. Ignore Size (Delete constraint)"
+        read -p "Choice (1-4): " size_choice
+        size_choice=${size_choice:-1}
+        
+        case $size_choice in
+            2)
+                RAW_DATA=$(echo "$RAW_DATA" | sed "s/font.size = .*/font.size = $val_1dec/")
+                # Set tolerance to ~0.05 (using 0.06 to be safe)
+                RAW_DATA=$(echo "$RAW_DATA" | sed "s/# font.size_tolerance = .*/font.size_tolerance = 0.06/")
+                echo "-> Updated to $val_1dec (Tolerance: 0.06)"
+                ;;
+            3)
+                RAW_DATA=$(echo "$RAW_DATA" | sed "s/font.size = .*/font.size = $val_int/")
+                # Set tolerance to ~0.5 (using 0.6 to be safe)
+                RAW_DATA=$(echo "$RAW_DATA" | sed "s/# font.size_tolerance = .*/font.size_tolerance = 0.6/")
+                echo "-> Updated to $val_int (Tolerance: 0.6)"
+                ;;
+            4)
+                RAW_DATA=$(echo "$RAW_DATA" | sed "s/font.size = .*/# font.size ignored/")
+                echo "-> Removed font size constraint"
+                ;;
+            *)
+                echo "-> Keeping exact size"
+                ;;
+        esac
+        echo ""
+    fi
+
+    read -p "Use this style? (y/n): " confirm
+    
+    if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then
+        # Use sed to force the 'level =' line to the user's chosen number
+        echo "$RAW_DATA" | sed "s/level = [0-9]*/level = $level_num/" >> "$RECIPE"
+        echo "${GREEN}Success! Added Level $level_num rule.${RESET}"
+        
+        # Immediate Feedback
+        echo "Analyzing matches..."
+        match_count=$(pdftocgen "$PDF" < "$RECIPE" | wc -l)
+        echo "${CYAN}Total matches found with current recipe: $match_count${RESET}"
+    else
+        echo "Cancelled."
+        # Restore backup if cancelled? No, we haven't touched recipe yet.
+        # But if we did partial edits (we didn't), we would restore.
+    fi
+    echo ""
+    read -p "Press Enter to continue..."
+}
+
+undo_last_rule() {
+    if [ -f "$RECIPE.bak" ]; then
+        cp "$RECIPE.bak" "$RECIPE"
+        echo "${GREEN}Restored recipe to state before last addition.${RESET}"
+    else
+        echo "${RED}No backup found. Cannot undo.${RESET}"
+    fi
+    sleep 1
+}
+
+show_tree_stats() {
+    echo "${BOLD}Generating Tree Preview & Statistics...${RESET}"
+    pdftocgen "$PDF" < "$RECIPE" > "$TOC_FILE"
+    
+    total=$(wc -l < "$TOC_FILE")
+    echo "Total Matches: $total"
+    
+    if [ "$total" -eq 0 ]; then
+        echo "No matches found."
+        read -p "Press Enter..."
+        return
+    fi
+
+    echo "${CYAN}Breakdown by Level:${RESET}"
+    awk '{count[$1]++} END {for (l in count) print "Level " l ": " count[l] " items"}' "$TOC_FILE" | sort
+    echo ""
+
+    awk -v total="$total" '
+        BEGIN {
+            split("", counts);
+        }
+        {
+            level = $1;
+            
+            # Increment current level and reset sub-levels
+            counts[level]++;
+            for (i = level + 1; i <= 10; i++) counts[i] = 0;
+            
+            # Build hierarchical prefix
+            prefix = counts[1];
+            for (i = 2; i <= level; i++) prefix = prefix "." counts[i];
+            
+            # Reconstruct the line without the level
+            $1 = "";
+            sub(/^[ \t]+/, "", $0);
+            
+            # Add indentation
+            indent = "";
+            for (i = 1; i < level; i++) indent = indent "  ";
+            
+            if (level > 1) icon = "└── "; else icon = "";
+            line = indent icon prefix ": " $0
+
+            # Decide whether to print based on total count
+            if (total <= 30) {
+                print line
+            } else {
+                if (NR <= 10) {
+                    print line
+                } else if (NR == 11) {
+                    print "  ..."
+                } else if (NR > total - 10) {
+                    print line
+                }
+            }
+        }' "$TOC_FILE"
+
+    echo ""
+    read -p "Press Enter..."
+}
+
+generate_pdf() {
+    echo ""
+    echo "${BOLD}Phase 1: Generating Text Hierarchy...${RESET}"
+    
+    # Generate the index file with hierarchical numbering
+    pdftocgen "$PDF" < "$RECIPE" | awk '
+        BEGIN {
+            split("", counts);
+        }
+        {
+            level = $1;
+            # Increment current level and reset sub-levels
+            counts[level]++;
+            for (i = level + 1; i <= 10; i++) counts[i] = 0;
+            
+            # Build hierarchical prefix
+            prefix = counts[1];
+            for (i = 2; i <= level; i++) prefix = prefix "." counts[i];
+            
+            # Reconstruct the line without the level
+            $1 = "";
+            sub(/^[ \t]+/, "", $0);
+            
+            print level " " prefix ": " $0
+        }' > "$TOC_FILE"
+    
+    NUM_ENTRIES=$(wc -l < "$TOC_FILE")
+    
+    if [ "$NUM_ENTRIES" -eq 0 ]; then
+        echo "${RED}No entries found.${RESET} Your recipe might be too strict or font detection failed."
+        echo "Try adding a different keyword or checking the page number."
+        read -p "Press Enter to return to menu..."
+        return
+    fi
+
+    # --- PREVIEW SECTION ---
+    echo ""
+    echo "${CYAN}Preview of extracted ToC (with hierarchical numbers):${RESET}"
+    echo "---------------------------------------------------"
+    # Reuse the tree preview logic for the final confirmation
+    awk -v total="$NUM_ENTRIES" '
+        {
+            level = $1;
+            line_text = $0;
+            sub(/^[0-9]+ /, "", line_text);
+            
+            # Add indentation
+            indent = "";
+            for (i = 1; i < level; i++) indent = indent "  ";
+            
+            if (level > 1) icon = "└── "; else icon = "";
+            out = indent icon line_text
+
+            if (total <= 20) {
+                print out
+            } else {
+                if (NR <= 10) {
+                    print out
+                } else if (NR == 11) {
+                    print "  ..."
+                } else if (NR > total - 5) {
+                    print out
+                }
+            }
+        }' "$TOC_FILE"
+    echo "---------------------------------------------------"
+    echo ""
+
+    read -p "Does this look correct? (y/n): " confirm
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        echo "${RED}Aborted.${RESET} Returning to menu so you can edit the recipe."
+        sleep 1
+        return
+    fi
+
+    echo ""
+    echo "${BOLD}Phase 2: Injecting into PDF...${RESET}"
+    OUTPUT_PDF="${PDF%.*}_tagged.pdf"
+    
+    # Inject the ToC
+    pdftocio -o "$OUTPUT_PDF" "$PDF" < "$TOC_FILE"
+    
+    echo ""
+    echo "${GREEN}Done! Saved as: $OUTPUT_PDF${RESET}"
+    echo "Cleaning up and exiting..."
+    exit 0
+}
+
+# --- 4. MAIN LOOP ---
+
+# Initialize recipe if missing
+if [ ! -f "$RECIPE" ]; then touch "$RECIPE"; fi
+
+while true; do
+    print_header
+    show_current_recipe
+    
+    echo "1. Add a Heading Rule (Dynamic Level)"
+    echo "2. Undo Last Rule Addition"
+    echo "3. Preview TOC Tree & Statistics"
+    echo "4. View/Edit Recipe File (opens in vim)"
+    echo "5. Clear Recipe & Start Over"
+    echo "6. ${BOLD}RUN & GENERATE PDF${RESET}"
+    echo "7. Quit"
+    echo ""
+    read -p "Select option: " opt
+
+    case $opt in
+        1) add_dynamic_level ;;
+        2) undo_last_rule ;;
+        3) show_tree_stats ;;
+        4) vim "$RECIPE" ;;
+        5) cp "$RECIPE" "$RECIPE.bak"; rm "$RECIPE"; touch "$RECIPE"; echo "Recipe cleared (Undo available)." ;;
+        6) generate_pdf ;;
+        7) exit 0 ;;
+        *) echo "Invalid option"; sleep 1 ;;
+    esac
+done

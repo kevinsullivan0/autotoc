@@ -1,0 +1,4 @@
+interface:
+  display_name: "AutoTOC"
+  short_description: "Safely inspect and add PDF bookmarks"
+  default_prompt: "Use $autotoc to inspect this PDF and create a safe bookmark outline."

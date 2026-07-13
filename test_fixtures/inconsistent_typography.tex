@@ -1,0 +1,10 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}\usepackage{xcolor}\usepackage{hyperref}\input{common}
+\newcommand{\oddsection}[2]{\phantomsection\pdfbookmark[1]{#2}{#1}\par\vspace{1.4em}{\large\sffamily\bfseries #2}\par\smallskip}
+\newcommand{\quietsection}[2]{\phantomsection\pdfbookmark[1]{#2}{#1}\par\vspace{1.4em}{\normalsize\itshape #2}\par\smallskip}
+\begin{document}{\LARGE A Report with Drifting Styles}\par\bigskip
+\oddsection{first}{First Major Theme}\morefiller
+\quietsection{second}{Second Major Theme}\morefiller
+\newpage\phantomsection\pdfbookmark[1]{THIRD MAJOR THEME}{third}{\Large\bfseries\color{blue!50!black} THIRD MAJOR THEME}\par\morefiller
+\oddsection{fourth}{Fourth Major Theme}\morefiller
+\end{document}

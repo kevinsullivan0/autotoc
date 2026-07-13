@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "fixtures": [
+    {"id":"unnumbered","pdf":"unnumbered.pdf","traits":["born-digital","unnumbered"],"outline":[
+      {"level":1,"title":"Opening Perspective","page":1},{"level":2,"title":"Questions and Scope","page":1},{"level":1,"title":"Methods Without Numbers","page":2},{"level":2,"title":"Reading the Evidence","page":2},{"level":1,"title":"Closing Reflections","page":3}]},
+    {"id":"two_column","pdf":"two_column.pdf","traits":["born-digital","two-column","spanning-heading"],"outline":[
+      {"level":1,"title":"Introduction","page":1},{"level":2,"title":"Local Signals","page":1},{"level":1,"title":"Paired Observations","page":1},{"level":2,"title":"Left and Right Context","page":2},{"level":1,"title":"A Spanning Interlude","page":3},{"level":1,"title":"Evaluation","page":4},{"level":2,"title":"Failure Cases","page":4},{"level":1,"title":"Conclusion","page":4}]},
+    {"id":"inconsistent_typography","pdf":"inconsistent_typography.pdf","traits":["born-digital","inconsistent-heading-typography"],"outline":[
+      {"level":1,"title":"First Major Theme","page":1},{"level":1,"title":"Second Major Theme","page":1},{"level":1,"title":"THIRD MAJOR THEME","page":2},{"level":1,"title":"Fourth Major Theme","page":2}]},
+    {"id":"legal_nested","pdf":"legal_nested.pdf","traits":["born-digital","legal","nested-numbering"],"outline":[
+      {"level":1,"title":"ARTICLE I - DEFINITIONS","page":1},{"level":2,"title":"1.1 Defined Terms","page":1},{"level":2,"title":"1.2 Rules of Construction","page":1},{"level":1,"title":"ARTICLE II - SERVICES","page":1},{"level":2,"title":"2.1 Scope of Services","page":2},{"level":3,"title":"(a) Standard Work","page":2},{"level":3,"title":"(b) Additional Work","page":2},{"level":2,"title":"2.2 Acceptance","page":3},{"level":1,"title":"ARTICLE III - TERM AND TERMINATION","page":3},{"level":2,"title":"3.1 Initial Term","page":3},{"level":2,"title":"3.2 Termination for Cause","page":4}]},
+    {"id":"printed_toc","pdf":"printed_toc.pdf","traits":["born-digital","printed-toc","multi-page-toc"],"outline":[
+      {"level":1,"title":"Foundations","page":4},{"level":2,"title":"Origins","page":4},{"level":2,"title":"Core Ideas","page":4},{"level":1,"title":"Design","page":6},{"level":2,"title":"Components","page":6},{"level":3,"title":"Small Parts","page":6},{"level":2,"title":"Assembly","page":7},{"level":1,"title":"Assessment","page":8},{"level":2,"title":"Measures","page":8},{"level":2,"title":"Interpretation","page":8},{"level":1,"title":"Closing Notes","page":10}]},
+    {"id":"ocr_scan","pdf":"ocr_scan.pdf","traits":["raster","ocr-text-layer","no-bookmarks"],"outline":[
+      {"level":1,"title":"Background and Purpose","page":1},{"level":2,"title":"Prior Records","page":1},{"level":1,"title":"Survey Procedure","page":3},{"level":2,"title":"Field Observations","page":3},{"level":1,"title":"Findings","page":4},{"level":1,"title":"Recommendations","page":4}]}
+  ]
+}

@@ -1,0 +1,498 @@
+use crate::extract::{ExtractionBackend, RawLine, merge_fragments};
+use pdfium_render::prelude::*;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    env,
+    path::{Path, PathBuf},
+};
+
+thread_local! {
+    static PDFIUM_INSTANCE: RefCell<Option<(PathBuf, Pdfium)>> = const { RefCell::new(None) };
+}
+
+struct Fragment {
+    text: String,
+    x0: f64,
+    x1: f64,
+    top: f64,
+    bottom: f64,
+    font: String,
+    size: f64,
+    pending_space: bool,
+}
+
+fn finish_fragment(
+    fragment: Option<Fragment>,
+    output: &mut Vec<RawLine>,
+    page_number: u32,
+    page_width: f64,
+    page_height: f64,
+) {
+    if let Some(fragment) = fragment {
+        if !fragment.text.trim().is_empty() {
+            output.push(RawLine {
+                page: page_number,
+                text: fragment.text,
+                x0: fragment.x0,
+                x1: fragment.x1,
+                top: fragment.top,
+                bottom: fragment.bottom,
+                page_width,
+                page_height,
+                font: fragment.font,
+                size: fragment.size,
+                ink_density: None,
+            });
+        }
+    }
+}
+
+pub struct PdfiumBackend {
+    pub library: PathBuf,
+    pub max_lines: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VisualRegion {
+    pub page: u32,
+    pub kind: String,
+    pub x0: f64,
+    pub x1: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub evidence: Vec<String>,
+}
+
+impl PdfiumBackend {
+    pub fn discover() -> Option<PathBuf> {
+        if let Some(path) = env::var_os("AUTOTOC_PDFIUM_LIB").map(PathBuf::from) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        if let Ok(executable) = env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                let path = directory.join(Pdfium::pdfium_platform_library_name());
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        let local = PathBuf::from("vendor/pdfium/lib").join(Pdfium::pdfium_platform_library_name());
+        local.is_file().then_some(local)
+    }
+
+    fn with_pdfium<R>(
+        &self,
+        operation: impl FnOnce(&Pdfium) -> Result<R, String>,
+    ) -> Result<R, String> {
+        PDFIUM_INSTANCE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                let bindings = Pdfium::bind_to_library(&self.library).map_err(|error| {
+                    format!(
+                        "cannot load PDFium from {}: {error}",
+                        self.library.display()
+                    )
+                })?;
+                *slot = Some((self.library.clone(), Pdfium::new(bindings)));
+            }
+            let (path, pdfium) = slot.as_ref().expect("PDFium initialized above");
+            if path != &self.library {
+                return Err(format!(
+                    "PDFium is already initialized from {}; cannot switch to {} in one process",
+                    path.display(),
+                    self.library.display()
+                ));
+            }
+            operation(pdfium)
+        })
+    }
+
+    pub fn analyze_regions(
+        &self,
+        pdf: &Path,
+        first_page: u32,
+        last_page: u32,
+        lines: &[RawLine],
+    ) -> Result<Vec<VisualRegion>, String> {
+        self.with_pdfium(|pdfium| {
+            let document = pdfium
+                .load_pdf_from_file(pdf, None)
+                .map_err(|error| error.to_string())?;
+        let mut regions = Vec::new();
+        for page_number in first_page..=last_page {
+            let page = document
+                .pages()
+                .get((page_number - 1) as PdfPageIndex)
+                .map_err(|error| error.to_string())?;
+            let width = page.width().value as f64;
+            let height = page.height().value as f64;
+            let mut table_paths = Vec::new();
+            for object in page.objects().iter() {
+                let classified = match &object {
+                    PdfPageObject::Image(_) => {
+                        Some(("figure", "PDFium image page object".to_string()))
+                    }
+                    PdfPageObject::XObjectForm(form) => {
+                        let mut images = 0;
+                        let mut paths = 0;
+                        let mut texts = 0;
+                        for child in form.iter() {
+                            match child {
+                                PdfPageObject::Image(_) => images += 1,
+                                PdfPageObject::Path(_) => paths += 1,
+                                PdfPageObject::Text(_) => texts += 1,
+                                _ => {}
+                            }
+                        }
+                        let kind = if images > 0 || paths >= 4 {
+                            "figure"
+                        } else {
+                            "form_xobject"
+                        };
+                        Some((
+                            kind,
+                            format!(
+                                "form contains {images} images, {paths} paths, {texts} text objects"
+                            ),
+                        ))
+                    }
+                    PdfPageObject::Path(_) => {
+                        if let Ok(bounds) = object.bounds() {
+                            let object_width = bounds.width().value as f64;
+                            let object_height = bounds.height().value as f64;
+                            if (object_width >= width * 0.08 && object_height <= 3.0)
+                                || (object_height >= height * 0.04 && object_width <= 3.0)
+                            {
+                                table_paths.push(bounds);
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                let Some((kind, evidence)) = classified else {
+                    continue;
+                };
+                let bounds = object.bounds().map_err(|error| error.to_string())?;
+                let area = bounds.width().value as f64 * bounds.height().value as f64;
+                if area < width * height * 0.005 {
+                    continue;
+                }
+                let kind = if kind == "figure" && area >= width * height * 0.80 {
+                    "page_image"
+                } else {
+                    kind
+                };
+                regions.push(VisualRegion {
+                    page: page_number,
+                    kind: kind.into(),
+                    x0: bounds.left().value as f64,
+                    x1: bounds.right().value as f64,
+                    top: height - bounds.top().value as f64,
+                    bottom: height - bounds.bottom().value as f64,
+                    evidence: vec![evidence],
+                });
+            }
+            if table_paths.len() >= 4 {
+                let x0 = table_paths
+                    .iter()
+                    .map(|bounds| bounds.left().value as f64)
+                    .fold(f64::INFINITY, f64::min);
+                let x1 = table_paths
+                    .iter()
+                    .map(|bounds| bounds.right().value as f64)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let top = height
+                    - table_paths
+                        .iter()
+                        .map(|bounds| bounds.top().value as f64)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                let bottom = height
+                    - table_paths
+                        .iter()
+                        .map(|bounds| bounds.bottom().value as f64)
+                        .fold(f64::INFINITY, f64::min);
+                regions.push(VisualRegion {
+                    page: page_number,
+                    kind: "table".into(),
+                    x0,
+                    x1,
+                    top,
+                    bottom,
+                    evidence: vec![format!("{} aligned vector rules", table_paths.len())],
+                });
+            }
+            let sidebar_lines: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    line.page == page_number
+                        && (line.x1 - line.x0) <= width * 0.30
+                        && ((line.x0 + line.x1) / 2.0 <= width * 0.22
+                            || (line.x0 + line.x1) / 2.0 >= width * 0.78)
+                })
+                .collect();
+            if sidebar_lines.len() >= 3 {
+                regions.push(VisualRegion {
+                    page: page_number,
+                    kind: "sidebar".into(),
+                    x0: sidebar_lines
+                        .iter()
+                        .map(|line| line.x0)
+                        .fold(f64::INFINITY, f64::min),
+                    x1: sidebar_lines
+                        .iter()
+                        .map(|line| line.x1)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                    top: sidebar_lines
+                        .iter()
+                        .map(|line| line.top)
+                        .fold(f64::INFINITY, f64::min),
+                    bottom: sidebar_lines
+                        .iter()
+                        .map(|line| line.bottom)
+                        .fold(f64::NEG_INFINITY, f64::max),
+                    evidence: vec![format!("{} narrow margin lines", sidebar_lines.len())],
+                });
+            }
+        }
+        let mut occurrences: HashMap<(i64, i64, i64, i64), HashSet<u32>> = HashMap::new();
+        for region in &regions {
+            if matches!(region.kind.as_str(), "figure" | "form_xobject") {
+                occurrences
+                    .entry((
+                        (region.x0 / 4.0).round() as i64,
+                        (region.x1 / 4.0).round() as i64,
+                        (region.top / 4.0).round() as i64,
+                        (region.bottom / 4.0).round() as i64,
+                    ))
+                    .or_default()
+                    .insert(region.page);
+            }
+        }
+        for region in &mut regions {
+            let key = (
+                (region.x0 / 4.0).round() as i64,
+                (region.x1 / 4.0).round() as i64,
+                (region.top / 4.0).round() as i64,
+                (region.bottom / 4.0).round() as i64,
+            );
+            if occurrences.get(&key).is_some_and(|pages| pages.len() >= 3) {
+                region.kind = "repeated_stamp".into();
+                region
+                    .evidence
+                    .push("same object geometry on at least three pages".into());
+            }
+        }
+            Ok(regions)
+        })
+    }
+
+    pub fn annotate_ink_density(&self, pdf: &Path, lines: &mut [RawLine]) -> Result<(), String> {
+        self.with_pdfium(|pdfium| {
+            let document = pdfium
+                .load_pdf_from_file(pdf, None)
+                .map_err(|error| error.to_string())?;
+            let pages: HashSet<u32> = lines.iter().map(|line| line.page).collect();
+            for page_number in pages {
+                let page = document
+                    .pages()
+                    .get((page_number - 1) as PdfPageIndex)
+                    .map_err(|error| error.to_string())?;
+                let target_width = page.width().value.round().max(1.0) as i32;
+                let bitmap = page
+                    .render_with_config(&PdfRenderConfig::new().set_target_width(target_width))
+                    .map_err(|error| error.to_string())?;
+                let pixels = bitmap.as_rgba_bytes();
+                let bitmap_width = bitmap.width().max(1) as usize;
+                let bitmap_height = bitmap.height().max(1) as usize;
+                let page_width = page.width().value.max(1.0) as f64;
+                let page_height = page.height().value.max(1.0) as f64;
+                let scale_x = bitmap_width as f64 / page_width;
+                let scale_y = bitmap_height as f64 / page_height;
+                for line in lines.iter_mut().filter(|line| line.page == page_number) {
+                    let x0 = (line.x0 * scale_x).floor().clamp(0.0, bitmap_width as f64) as usize;
+                    let x1 = (line.x1 * scale_x).ceil().clamp(0.0, bitmap_width as f64) as usize;
+                    let y0 = (line.top * scale_y)
+                        .floor()
+                        .clamp(0.0, bitmap_height as f64) as usize;
+                    let y1 = (line.bottom * scale_y)
+                        .ceil()
+                        .clamp(0.0, bitmap_height as f64) as usize;
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let mut dark = 0usize;
+                    let mut count = 0usize;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let offset = (y * bitmap_width + x) * 4;
+                            if offset + 2 >= pixels.len() {
+                                continue;
+                            }
+                            let luminance = (pixels[offset] as u32 * 21
+                                + pixels[offset + 1] as u32 * 72
+                                + pixels[offset + 2] as u32 * 7)
+                                / 100;
+                            dark += usize::from(luminance < 180);
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        line.ink_density = Some(dark as f64 / count as f64);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ExtractionBackend for PdfiumBackend {
+    fn extract(&self, pdf: &Path, first_page: u32, last_page: u32) -> Result<Vec<RawLine>, String> {
+        if first_page == 0 || last_page < first_page {
+            return Err("page range must be ascending and 1-based".into());
+        }
+        self.with_pdfium(|pdfium| {
+            let document = pdfium
+                .load_pdf_from_file(pdf, None)
+                .map_err(|error| format!("PDFium cannot open {}: {error}", pdf.display()))?;
+            let page_count = document.pages().len() as u32;
+            if last_page > page_count {
+                return Err(format!(
+                    "requested page {last_page}, but the PDF has {page_count} pages"
+                ));
+            }
+            let mut result = Vec::new();
+            for page_number in first_page..=last_page {
+                let page = document
+                    .pages()
+                    .get((page_number - 1) as PdfPageIndex)
+                    .map_err(|error| error.to_string())?;
+                let page_width = page.width().value as f64;
+                let page_height = page.height().value as f64;
+                let page_start = result.len();
+                let page_text = page.text().map_err(|error| error.to_string())?;
+                for object in page.objects().iter() {
+                    let Some(text) = object.as_text_object() else {
+                        continue;
+                    };
+                    let content = page_text.for_object(text);
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    if self.max_lines.is_some_and(|limit| result.len() >= limit) {
+                        return Err(format!(
+                            "extraction exceeded the configured {}-line memory guard",
+                            self.max_lines.unwrap_or(0)
+                        ));
+                    }
+                    let bounds = text.bounds().map_err(|error| error.to_string())?;
+                    let font = text.font().name();
+                    result.push(RawLine {
+                        page: page_number,
+                        text: content,
+                        x0: bounds.left().value as f64,
+                        x1: bounds.right().value as f64,
+                        top: page_height - bounds.top().value as f64,
+                        bottom: page_height - bounds.bottom().value as f64,
+                        page_width,
+                        page_height,
+                        font,
+                        size: text.scaled_font_size().value as f64,
+                        ink_density: None,
+                    });
+                }
+                // OCR text layers and text nested in unsupported form objects may be
+                // visible through PDFium's text-page API but absent from page.objects().
+                if result.len() == page_start {
+                    let mut fragment: Option<Fragment> = None;
+                    for character in page_text.chars().iter() {
+                        let Some(value) = character.unicode_char() else {
+                            continue;
+                        };
+                        if value.is_control() && !matches!(value, '\r' | '\n') {
+                            continue;
+                        }
+                        if matches!(value, '\r' | '\n') {
+                            finish_fragment(
+                                fragment.take(),
+                                &mut result,
+                                page_number,
+                                page_width,
+                                page_height,
+                            );
+                            continue;
+                        }
+                        if value.is_whitespace() {
+                            if let Some(current) = fragment.as_mut() {
+                                current.pending_space = true;
+                            }
+                            continue;
+                        }
+                        let bounds = character
+                            .tight_bounds()
+                            .or_else(|_| character.loose_bounds())
+                            .map_err(|error| error.to_string())?;
+                        let x0 = bounds.left().value as f64;
+                        let x1 = bounds.right().value as f64;
+                        let top = page_height - bounds.top().value as f64;
+                        let bottom = page_height - bounds.bottom().value as f64;
+                        let font = character.font_name();
+                        let size = character.scaled_font_size().value as f64;
+                        let starts_new = fragment.as_ref().is_some_and(|current| {
+                            (current.top - top).abs() > current.size.max(size) * 0.65
+                                || x0 + 2.0 < current.x1
+                                || current.font != font
+                                || (current.size - size).abs() > 0.25
+                        });
+                        if starts_new {
+                            finish_fragment(
+                                fragment.take(),
+                                &mut result,
+                                page_number,
+                                page_width,
+                                page_height,
+                            );
+                        }
+                        let current = fragment.get_or_insert_with(|| Fragment {
+                            text: String::new(),
+                            x0,
+                            x1,
+                            top,
+                            bottom,
+                            font: font.clone(),
+                            size,
+                            pending_space: false,
+                        });
+                        if current.pending_space && !current.text.is_empty() {
+                            current.text.push(' ');
+                        }
+                        current.pending_space = false;
+                        current.text.push(value);
+                        current.x1 = current.x1.max(x1);
+                        current.top = current.top.min(top);
+                        current.bottom = current.bottom.max(bottom);
+                    }
+                    finish_fragment(
+                        fragment.take(),
+                        &mut result,
+                        page_number,
+                        page_width,
+                        page_height,
+                    );
+                }
+            }
+            if self.max_lines.is_some_and(|limit| result.len() > limit) {
+                return Err(format!(
+                    "extraction exceeded the configured {}-line memory guard",
+                    self.max_lines.unwrap_or(0)
+                ));
+            }
+            Ok(merge_fragments(result))
+        })
+    }
+}

@@ -1,0 +1,1 @@
+Do NOT read all of these pdfs. There is far too much text here to economically fit in your context. You can look at a couple pages to get a feel for them, but do not brute force manually try to get a toc from them. Note that a couple already have tocs embedded in them that you can use to verify. These vary from latex-produced papers to humanities books that may be scanned.

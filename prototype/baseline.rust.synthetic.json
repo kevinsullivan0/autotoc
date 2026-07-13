@@ -1,0 +1,699 @@
+{
+  "schema_version": "autotoc-rust-inference-benchmark-v1",
+  "fixtures": [
+    {
+      "id": "unnumbered",
+      "ground_truth_count": 5,
+      "prediction_count": 5,
+      "matched_count": 5,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "Opening Perspective",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Opening Perspective",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Questions and Scope",
+            "page": 1,
+            "level": 2
+          },
+          "prediction": {
+            "title": "Questions and Scope",
+            "page": 1,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Methods Without Numbers",
+            "page": 2,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Methods Without Numbers",
+            "page": 2,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Reading the Evidence",
+            "page": 2,
+            "level": 2
+          },
+          "prediction": {
+            "title": "Reading the Evidence",
+            "page": 2,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Closing Reflections",
+            "page": 3,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Closing Reflections",
+            "page": 3,
+            "level": 1
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    },
+    {
+      "id": "two_column",
+      "ground_truth_count": 8,
+      "prediction_count": 8,
+      "matched_count": 8,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "Introduction",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "1 Introduction",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Local Signals",
+            "page": 1,
+            "level": 2
+          },
+          "prediction": {
+            "title": "1.1 Local Signals",
+            "page": 1,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Paired Observations",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "2 Paired Observations",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Left and Right Context",
+            "page": 2,
+            "level": 2
+          },
+          "prediction": {
+            "title": "2.1 Left and Right Context",
+            "page": 2,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "A Spanning Interlude",
+            "page": 3,
+            "level": 1
+          },
+          "prediction": {
+            "title": "3 A Spanning Interlude",
+            "page": 3,
+            "level": 1
+          },
+          "score": 0.9474
+        },
+        {
+          "truth": {
+            "title": "Evaluation",
+            "page": 4,
+            "level": 1
+          },
+          "prediction": {
+            "title": "4 Evaluation",
+            "page": 4,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Failure Cases",
+            "page": 4,
+            "level": 2
+          },
+          "prediction": {
+            "title": "4.1 Failure Cases",
+            "page": 4,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Conclusion",
+            "page": 4,
+            "level": 1
+          },
+          "prediction": {
+            "title": "5 Conclusion",
+            "page": 4,
+            "level": 1
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    },
+    {
+      "id": "inconsistent_typography",
+      "ground_truth_count": 4,
+      "prediction_count": 4,
+      "matched_count": 4,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "First Major Theme",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "First Major Theme",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Second Major Theme",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Second Major Theme",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "THIRD MAJOR THEME",
+            "page": 2,
+            "level": 1
+          },
+          "prediction": {
+            "title": "THIRD MAJOR THEME",
+            "page": 2,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Fourth Major Theme",
+            "page": 2,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Fourth Major Theme",
+            "page": 2,
+            "level": 1
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    },
+    {
+      "id": "legal_nested",
+      "ground_truth_count": 11,
+      "prediction_count": 11,
+      "matched_count": 11,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "ARTICLE I - DEFINITIONS",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "ARTICLE I - DEFINITIONS",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "1.1 Defined Terms",
+            "page": 1,
+            "level": 2
+          },
+          "prediction": {
+            "title": "1.1 Defined Terms",
+            "page": 1,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "1.2 Rules of Construction",
+            "page": 1,
+            "level": 2
+          },
+          "prediction": {
+            "title": "1.2 Rules of Construction",
+            "page": 1,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "ARTICLE II - SERVICES",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "ARTICLE II - SERVICES",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "2.1 Scope of Services",
+            "page": 2,
+            "level": 2
+          },
+          "prediction": {
+            "title": "2.1 Scope of Services",
+            "page": 2,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "(a) Standard Work",
+            "page": 2,
+            "level": 3
+          },
+          "prediction": {
+            "title": "(a) Standard Work",
+            "page": 2,
+            "level": 3
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "(b) Additional Work",
+            "page": 2,
+            "level": 3
+          },
+          "prediction": {
+            "title": "(b) Additional Work",
+            "page": 2,
+            "level": 3
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "2.2 Acceptance",
+            "page": 3,
+            "level": 2
+          },
+          "prediction": {
+            "title": "2.2 Acceptance",
+            "page": 3,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "ARTICLE III - TERM AND TERMINATION",
+            "page": 3,
+            "level": 1
+          },
+          "prediction": {
+            "title": "ARTICLE III - TERM AND TERMINATION",
+            "page": 3,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "3.1 Initial Term",
+            "page": 3,
+            "level": 2
+          },
+          "prediction": {
+            "title": "3.1 Initial Term",
+            "page": 3,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "3.2 Termination for Cause",
+            "page": 4,
+            "level": 2
+          },
+          "prediction": {
+            "title": "3.2 Termination for Cause",
+            "page": 4,
+            "level": 2
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    },
+    {
+      "id": "printed_toc",
+      "ground_truth_count": 11,
+      "prediction_count": 11,
+      "matched_count": 11,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "Foundations",
+            "page": 4,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Chapter 1 Foundations",
+            "page": 4,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Origins",
+            "page": 4,
+            "level": 2
+          },
+          "prediction": {
+            "title": "1.1 Origins",
+            "page": 4,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Core Ideas",
+            "page": 4,
+            "level": 2
+          },
+          "prediction": {
+            "title": "1.2 Core Ideas",
+            "page": 4,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Design",
+            "page": 6,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Chapter 2 Design",
+            "page": 6,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Components",
+            "page": 6,
+            "level": 2
+          },
+          "prediction": {
+            "title": "2.1 Components",
+            "page": 6,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Small Parts",
+            "page": 6,
+            "level": 3
+          },
+          "prediction": {
+            "title": "2.1.1 Small Parts",
+            "page": 6,
+            "level": 3
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Assembly",
+            "page": 7,
+            "level": 2
+          },
+          "prediction": {
+            "title": "2.2 Assembly",
+            "page": 7,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Assessment",
+            "page": 8,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Chapter 3 Assessment",
+            "page": 8,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Measures",
+            "page": 8,
+            "level": 2
+          },
+          "prediction": {
+            "title": "3.1 Measures",
+            "page": 8,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Interpretation",
+            "page": 8,
+            "level": 2
+          },
+          "prediction": {
+            "title": "3.2 Interpretation",
+            "page": 8,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Closing Notes",
+            "page": 10,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Chapter 4 Closing Notes",
+            "page": 10,
+            "level": 1
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    },
+    {
+      "id": "ocr_scan",
+      "ground_truth_count": 6,
+      "prediction_count": 6,
+      "matched_count": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "exact_page_accuracy": 1.0,
+      "raw_absolute_hierarchy_accuracy": 1.0,
+      "hierarchy_level_offset": 0,
+      "hierarchy_accuracy": 1.0,
+      "matches": [
+        {
+          "truth": {
+            "title": "Background and Purpose",
+            "page": 1,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Background  and  Purpose",
+            "page": 1,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Prior Records",
+            "page": 1,
+            "level": 2
+          },
+          "prediction": {
+            "title": "Prior  Records",
+            "page": 1,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Survey Procedure",
+            "page": 3,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Survey  Procedure",
+            "page": 3,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Field Observations",
+            "page": 3,
+            "level": 2
+          },
+          "prediction": {
+            "title": "Field  Observations",
+            "page": 3,
+            "level": 2
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Findings",
+            "page": 4,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Findings",
+            "page": 4,
+            "level": 1
+          },
+          "score": 1.0
+        },
+        {
+          "truth": {
+            "title": "Recommendations",
+            "page": 4,
+            "level": 1
+          },
+          "prediction": {
+            "title": "Recommendations",
+            "page": 4,
+            "level": 1
+          },
+          "score": 1.0
+        }
+      ],
+      "missed": [],
+      "extra": []
+    }
+  ],
+  "aggregate": {
+    "expected": 45,
+    "predicted": 45,
+    "matched": 45,
+    "precision": 1.0,
+    "recall": 1.0
+  }
+}
