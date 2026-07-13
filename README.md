@@ -73,9 +73,13 @@ Clone the repository and run:
 ```
 
 By default this installs `autotoc` and `libpdfium.dylib` into
-`~/.local/bin`. If that directory is not already in your shell path, the
-installer uses `$SHELL` to print the appropriate startup file and command. For
-zsh, it recommends adding this to `~/.zshrc`:
+`~/.local/bin`. A current optimized Intel macOS build is approximately 4 MB for
+the AutoTOC binary plus 7 MB for PDFium, or about 11 MB installed. Exact sizes
+vary by architecture, compiler, and PDFium build.
+
+If that directory is not already in your shell path, the installer uses
+`$SHELL` to print the appropriate startup file and command. For zsh, it
+recommends adding this to `~/.zshrc`:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"

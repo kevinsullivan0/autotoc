@@ -2,9 +2,13 @@
 
 ## Project overview
 
-This repository is developing **AutoTOC**, a local, CPU-first tool for discovering document structure and adding useful nested bookmarks to PDFs that lack them.
+This repository contains **AutoTOC**, a local, CPU-first tool for discovering document structure and adding useful nested bookmarks to PDFs that lack them.
 
-The intended production result is a small Rust CLI. The Python research prototype remains the behavioral oracle; the correctness-first Rust implementation now matches the synthetic suite and established bounded real samples using a pinned dynamic PDFium 7763 backend, with Poppler retained as an optional oracle/fallback. It supports extraction, inference, policy, preview, sidecars, visual-region inspection, and safe bookmark writing.
+The production implementation is a small pre-1.0 Rust CLI. The Python research
+prototype remains a behavioral oracle. The Rust implementation uses a pinned
+dynamic PDFium 7763 backend, with Poppler retained as an optional oracle and
+fallback. It supports extraction, inference, policy, preview, sidecars,
+visual-region inspection, and safe bookmark writing.
 
 Read [ROADMAP.md](ROADMAP.md) before making architectural changes. It contains the current milestone, completed work, benchmark snapshot, quality gates, and ordered next steps.
 
@@ -18,21 +22,22 @@ Read [ROADMAP.md](ROADMAP.md) before making architectural changes. It contains t
 - Preserve source geometry and evidence for every inferred heading.
 - Keep detection, hierarchy inference, and bookmark policy separate.
 - Treat OCR documents as a distinct inference mode.
-- Eventually emit both PDF bookmarks and an agent-friendly JSONL sidecar.
+- Emit both PDF bookmarks and an optional agent-friendly JSONL sidecar.
 
 ## Current milestone
 
-**Pre-1.0 validation on broader user-provided documents**
+**Usable pre-1.0 release with maintenance driven by concrete needs**
 
 The Rust correctness, distribution, and bounded-performance gates are complete.
 PDFium 7763 is the packaged default backend; Poppler remains an optional oracle
 and fallback. The Python prototype remains a behavioral oracle.
 
-The immediate work is to test additional short, representative page ranges,
-classify disagreements instead of tuning blindly to publisher bookmarks, and fix
-only failures supported by reproducible evidence. Keep the gates in `ROADMAP.md`
-intact. Do not train a classical classifier until a diverse publisher-disjoint
-corpus exists.
+There is no standing feature or maintenance commitment. For future changes,
+start from a concrete failure, reproduce it on a bounded page range, classify
+the disagreement instead of tuning blindly to publisher bookmarks, and add a
+machine-generated regression fixture when practical. Keep the gates in
+`ROADMAP.md` intact. Do not train a classical classifier until a diverse,
+publisher-disjoint corpus exists.
 
 ## Repository map
 
@@ -57,8 +62,8 @@ test_fixtures/
   *.tex                         fixture sources
   *.pdf                         short generated fixtures
 test_pdfs/
-  README.md                     real-PDF testing warning and context
-  new/                          newer real-world samples
+  README.md                     local real-PDF testing warning and context
+  **/*.pdf                      private/local samples; always ignored
 ```
 
 Temporary experiment output belongs under `tmp/pdfs/` and must not become part of the product interface.
@@ -209,13 +214,11 @@ The earlier EdgeParse installation compiled roughly 200 Rust dependencies and wa
 
 ### Prefer bounded real-world samples
 
-Current validated bounded samples include:
-
-- iOlius, pages 1-20;
-- McKenzie, pages 1-30;
-- Nixon, pages 1-14;
-- Schwichtenberg, pages 1-20;
-- short synthetic fixtures of 2-10 pages.
+Real-world samples may exist locally under `test_pdfs/`, but they are not part
+of the repository and an agent must not assume any particular document is
+available. Use one locally available document at a time and keep extraction to
+a short, relevant page range. The committed synthetic fixtures are the portable
+regression baseline.
 
 Use embedded bookmarks as imperfect ground truth. A publisher may omit useful title, abstract, or appendix nodes, so classify benchmark disagreements as:
 
@@ -257,23 +260,16 @@ Never hide a regression by changing the evaluator threshold without documented e
 
 ## Current benchmark interpretation
 
-Strong bounded results:
+The committed synthetic suite is the reproducible baseline. Bounded local
+tests on uncommitted academic, book, OCR, and legal documents informed the
+implementation, but their names, contents, and availability are not part of
+the project contract. Do not encode local benchmark names in tests or agent
+instructions.
 
-- iOlius pages 1-20, publisher policy: perfect on the current benchmark.
-- McKenzie pages 1-30, publisher policy: perfect on the current benchmark.
-- Nixon pages 1-14: strong Roman/alphabetic recovery and useful appendix structure.
-
-Known weaknesses:
-
-- inconsistent one-off heading styles have low recall;
-- true XY-Cut-style page regions are not implemented;
-- legal hierarchy is only partially modeled;
-- printed TOC labels and titles are not fully composed/aligned;
-- OCR mode recovers only part of the synthetic expected outline;
-- unnumbered opening-page policy remains imperfect;
-- table and list suppression is still heuristic.
-
-See `ROADMAP.md` for the most current snapshot.
+Known limitations remain document-dependent: unusual one-off typography,
+complex reading order, incomplete or noisy OCR, ambiguous legal nesting,
+printed-TOC mismatches, and table/list lookalikes can reduce accuracy. See
+`ROADMAP.md` for the current benchmark snapshot and optional future work.
 
 ## Coding expectations
 
@@ -291,8 +287,17 @@ See `ROADMAP.md` for the most current snapshot.
 
 ## File-editing and repository hygiene
 
-- Preserve user-provided PDFs and fixture artifacts.
-- Do not edit or replace files under `test_pdfs/`.
+- Preserve user-provided PDFs and generated fixture artifacts.
+- Treat everything under `test_pdfs/` except its documentation as private,
+  local-only test data. Do not edit, move, rename, or delete it.
+- Never stage or commit PDFs, page images, OCR output, or extracted content from
+  `test_pdfs/`, including files under `test_pdfs/new/`. The ignore rules are a
+  safeguard, not permission to force-add files.
+- The only PDFs intended for version control are short, machine-generated
+  fixtures under `test_fixtures/`, produced from committed fixture sources.
+- Before committing, run `git status --short` and `git ls-files '*.pdf'`; every
+  listed PDF must be a generated `test_fixtures/` artifact. Never use
+  `git add -f` to bypass this policy.
 - Generated experiment output belongs under `tmp/`.
 - Do not commit caches, rendered page images, or transient benchmark JSON unless the roadmap explicitly adopts them as baseline artifacts.
 - Do not remove the original Bash implementation; it is historical and behavioral reference material.
@@ -339,11 +344,14 @@ Any eventual model must be:
 - benchmarked on held-out publishers;
 - one evidence channel rather than the final authority.
 
-## Rust porting rule
+## Rust and prototype rule
 
-Do not port experimental logic simply because Rust is the intended production language. First prove behavior in the research prototype.
-
-The Rust port begins only after the quality and schema gates in `ROADMAP.md` pass. When it begins, preserve the benchmark suite and intermediate representation so Python and Rust implementations can be compared directly.
+Rust is the production implementation. For uncertain inference changes, first
+prove the behavior cheaply in the Python prototype when that will reduce risk,
+then port the validated behavior to Rust. Keep the benchmark suite and frozen
+intermediate representation compatible so the two implementations can be
+compared directly. Do not leave a user-facing feature implemented only in the
+prototype.
 
 ## Definition of done for a task
 

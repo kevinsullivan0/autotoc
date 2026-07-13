@@ -1,11 +1,8 @@
 /target/
 /dist/
 /vendor/pdfium/
-/test_pdfs/broad_validation/
-/test_pdfs/legal_validation/
-/test_pdfs/**/*.pdf
-/test_pdfs/**/*.png
-/test_pdfs/**/*.jpg
+/test_pdfs/**
+!/test_pdfs/README.md
 **/__pycache__/
 *.pyc
 /tmp/
