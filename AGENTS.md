@@ -298,6 +298,24 @@ See `ROADMAP.md` for the most current snapshot.
 - Do not remove the original Bash implementation; it is historical and behavioral reference material.
 - Keep fixture sources and `manifest.json` synchronized.
 
+### Commit messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/) for repository
+history. Choose the narrowest accurate type and write the subject in the
+imperative mood, for example:
+
+```text
+docs: record optional future work
+fix: suppress repeated legal headers
+feat: read tagged PDF headings
+test: add malformed page-label regression
+```
+
+Use `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, or `chore`
+as appropriate. Add a scope only when it makes the subject clearer. Mark a
+breaking change with `!` and explain it in the commit body. Keep unrelated
+changes in separate commits when practical.
+
 ## When to consider machine learning
 
 Do not add ML merely because a heuristic case is difficult.

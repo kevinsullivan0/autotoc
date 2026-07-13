@@ -449,7 +449,7 @@ autotoc generate book.pdf \
 Distribution checklist:
 
 - [x] Produce a local macOS package containing the CLI and pinned PDFium library; Poppler is optional.
-- [x] Add a source installer for `~/.local/bin` with an override for `~/bin` or another destination.
+- [x] Add a source installer for `~/.local/bin` with a custom-destination override.
 - [x] Replace artifact-producing release automation with test-only macOS/Linux CI.
 - [x] Document that Windows, Cargo publication, Homebrew, and GitHub binary releases are unsupported or intentionally out of scope.
 - [x] Add Cargo-style automatic colors with `NO_COLOR` and `--color auto|always|never` controls.
@@ -505,6 +505,22 @@ These results cover bounded page ranges and are not yet a claim of general accur
 10. [x] Decide that a classical re-ranker is not yet justified: both difficult review fixtures require zero corrections, while the corpus is not diverse enough for leakage-safe held-out evidence.
 11. [x] Freeze the intermediate schema.
 12. [x] Reassess and pass the Rust porting gate.
+
+## Optional future work
+
+This is an idea backlog, not a maintenance promise. The current tool is usable as-is; these items should only be pursued when they solve a concrete document the owner cares about.
+
+- Read tagged-PDF structure trees (`StructTreeRoot`, `H1`-`H6`) as authoritative heading evidence when available.
+- Improve printed-TOC alignment for entries whose wording, ligatures, or page labels differ from body headings.
+- Improve mixed scanned/born-digital and poor-OCR handling while retaining bounded CPU and memory use.
+- Expand multilingual layout support, including right-to-left, CJK, and vertical text.
+- Add targeted fixtures for more legal forms, statutes, court filings, books, and publisher layouts.
+- Harden diagnostics for encrypted, malformed, signed, PDF/A, and unusually encoded PDFs.
+- Smoke-test source installation on clean Apple Silicon, Intel macOS, Linux, and WSL environments; keep Linux PDFium setup user-supplied and documented.
+- Exercise the included agent skill in a real Codex or Claude Code workflow and refine it only if practical failures appear.
+- Update pinned PDFium only for a concrete security or compatibility reason, followed by the bounded regression suite.
+- Reconsider a small classical re-ranker only after collecting a diverse, publisher-disjoint labeled corpus; avoid training on a single PDF unless testing demonstrates a clear benefit.
+- Keep native Windows support, package-manager publication, binary releases, and a formal contribution/support process out of scope unless the owner later wants them.
 
 ## Definition of success
 
