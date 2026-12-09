@@ -1516,18 +1516,62 @@ pub fn plan_toc_links(
         None => (folio_roman_offset, folio_roman_offset.is_some()),
     };
 
+    // Guard against broken/misaligned PDF `/PageLabels` (e.g. publisher PDFs that label
+    // physical page 2 as `"1"` despite front matter before the main body). When we have a
+    // verified content-derived offset from body headings or page folios, only trust
+    // `/PageLabels` for that numbering system if it agrees with the verified offset.
+    let label_lookup = |raw_label: &str| -> Option<u32> {
+        exact_label_map
+            .get(raw_label)
+            .or_else(|| lower_label_map.get(&raw_label.to_ascii_lowercase()))
+            .copied()
+            .filter(|&p| p >= 1 && p <= page_count)
+    };
+    let page_labels_trustworthy = |is_roman: bool, verified_offset: Option<i64>| -> bool {
+        let Some(off) = verified_offset else {
+            return true;
+        };
+        let mut agree = 0usize;
+        let mut disagree = 0usize;
+        for entry in &entries {
+            if entry.printed_page_is_roman != is_roman {
+                continue;
+            }
+            let (Some(raw_label), Some(num)) = (&entry.printed_page, entry.printed_page_num) else {
+                continue;
+            };
+            let Some(label_page) = label_lookup(raw_label) else {
+                continue;
+            };
+            let expected = num as i64 + off;
+            if (label_page as i64 - expected).abs() <= 1 {
+                agree += 1;
+            } else {
+                disagree += 1;
+            }
+        }
+        disagree == 0 || agree >= disagree
+    };
+    let arabic_labels_valid = page_labels_trustworthy(false, arabic_offset);
+    let roman_labels_valid = page_labels_trustworthy(true, roman_offset);
+
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
 
     for entry in &entries {
         // Step 1: Determine expected physical page from /PageLabels or learned offset.
         let mut expected_page: Option<(u32, &'static str)> = None;
-        if let Some(raw_label) = &entry.printed_page
-            && let Some(&p) = exact_label_map
-                .get(raw_label)
-                .or_else(|| lower_label_map.get(&raw_label.to_ascii_lowercase()))
-            && p >= 1
-            && p <= page_count
+        let use_page_labels = match (
+            entry.printed_page_num.is_some(),
+            entry.printed_page_is_roman,
+        ) {
+            (true, false) => arabic_labels_valid,
+            (true, true) => roman_labels_valid,
+            (false, _) => true,
+        };
+        if use_page_labels
+            && let Some(raw_label) = &entry.printed_page
+            && let Some(p) = label_lookup(raw_label)
         {
             expected_page = Some((p, "page_label"));
         }
@@ -2860,5 +2904,35 @@ mod tests {
             visual_top_to_xyz_destination_for_height(&doc, page_id, Some(192.0), Some(792.0));
         assert_eq!(pdfium_dest[3], Object::Real(606.0));
         assert_eq!(poppler_dest[3], Object::Real(606.0));
+    }
+
+    #[test]
+    fn prefers_verified_offset_over_misaligned_page_labels() {
+        let lines = vec![
+            raw(10, "Contents", 250.0, 340.0, 60.0),
+            raw(10, "1 Introduction . . . . . 1", 72.0, 520.0, 110.0),
+            raw(10, "2 Resultants . . . . . 27", 72.0, 520.0, 128.0),
+            raw(10, "3 Local Rings . . . . . 45", 72.0, 520.0, 146.0),
+            raw(12, "1 Introduction", 72.0, 220.0, 80.0),
+            raw(38, "2 Resultants", 72.0, 200.0, 80.0),
+            raw(56, "3 Local Rings", 72.0, 200.0, 80.0),
+        ];
+        let candidates = vec![
+            cand(12, "1 Introduction", 80.0),
+            cand(38, "2 Resultants", 80.0),
+        ];
+        // Simulate broken publisher /PageLabels shifted 10 pages too early ("2": "1", "28": "27", ...).
+        let mut labels = BTreeMap::new();
+        labels.insert(1, "C1".to_string());
+        for phys in 2..=60u32 {
+            labels.insert(phys, (phys - 1).to_string());
+        }
+        let plan = plan_toc_links(&lines, &candidates, &labels, 60);
+        assert_eq!(plan.arabic_page_offset, Some(11));
+        assert_eq!(plan.resolved.len(), 3);
+        assert_eq!(plan.resolved[0].target_page, 12);
+        assert_eq!(plan.resolved[1].target_page, 38);
+        assert_eq!(plan.resolved[2].target_page, 56);
+        assert_eq!(plan.resolved[2].target_top, Some(80.0));
     }
 }
