@@ -77,20 +77,26 @@ pub(crate) fn merge_fragments(mut lines: Vec<RawLine>) -> Vec<RawLine> {
             .then_with(|| left.x0.total_cmp(&right.x0))
     });
     let mut clusters: Vec<Vec<RawLine>> = Vec::new();
+    let mut page_cluster_start = 0usize;
+    let mut current_page = 0u32;
     for line in lines {
-        let matching = clusters.iter().rposition(|cluster| {
-            let sample = &cluster[0];
-            if sample.page != line.page {
-                return false;
-            }
-            let overlap = sample.bottom.min(line.bottom) - sample.top.max(line.top);
-            let minimum_height = (sample.bottom - sample.top)
-                .min(line.bottom - line.top)
-                .max(1.0);
-            overlap / minimum_height >= 0.45
-                || (sample.top - line.top).abs() <= 2.0
-                || (sample.bottom - line.bottom).abs() <= 2.0
-        });
+        if line.page != current_page {
+            current_page = line.page;
+            page_cluster_start = clusters.len();
+        }
+        let matching = clusters[page_cluster_start..]
+            .iter()
+            .rposition(|cluster| {
+                let sample = &cluster[0];
+                let overlap = sample.bottom.min(line.bottom) - sample.top.max(line.top);
+                let minimum_height = (sample.bottom - sample.top)
+                    .min(line.bottom - line.top)
+                    .max(1.0);
+                overlap / minimum_height >= 0.45
+                    || (sample.top - line.top).abs() <= 2.0
+                    || (sample.bottom - line.bottom).abs() <= 2.0
+            })
+            .map(|offset| page_cluster_start + offset);
         if let Some(index) = matching {
             clusters[index].push(line);
         } else {
@@ -144,7 +150,7 @@ impl ExtractionBackend for PopplerBackend {
             return Err("page range must be ascending and 1-based".into());
         }
         let mut child = Command::new("pdftohtml")
-            .args(["-q", "-xml", "-hidden", "-zoom", "1.0", "-f"])
+            .args(["-q", "-i", "-xml", "-hidden", "-zoom", "1.0", "-f"])
             .arg(first_page.to_string())
             .arg("-l")
             .arg(last_page.to_string())
@@ -234,6 +240,117 @@ mod tests {
         assert_eq!(
             text_content("<text><a href=\"x\">A</a> B</text>").as_deref(),
             Some("A B")
+        );
+    }
+
+    #[test]
+    fn poppler_extract_does_not_create_files_in_source_dir() {
+        if Command::new("pdftohtml").arg("-v").output().is_err() {
+            return;
+        }
+        use lopdf::{Document, Object, Stream, content::Content, content::Operation, dictionary};
+        let unique = format!(
+            "autotoc-poppler-no-side-effects-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("with_image.pdf");
+
+        // Build a minimal 1-page PDF containing both text and an embedded RGB image XObject.
+        // Without `-i`, `pdftohtml` writes extracted `.png`/`.jpg` files next to `with_image.pdf`.
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let img_pixels: Vec<u8> = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let image_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            img_pixels,
+        ));
+        let content = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![
+                        100.into(),
+                        0.into(),
+                        0.into(),
+                        100.into(),
+                        72.into(),
+                        500.into(),
+                    ],
+                ),
+                Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 14.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Poppler Safety Test")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im0" => image_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+
+        let backend = PopplerBackend::default();
+        let lines = backend.extract(&pdf_path, 1, 1).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Poppler Safety Test")),
+            "expected text to be extracted: {lines:?}"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            entries,
+            vec!["with_image.pdf".to_string()],
+            "pdftohtml must not create any side-effect files in the source PDF directory"
         );
     }
 }

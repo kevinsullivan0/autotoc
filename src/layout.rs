@@ -31,11 +31,11 @@ fn largest_gap(lines: &[&RawLine], axis: Axis) -> Option<Cut> {
     intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
     let mut merged: Vec<(f64, f64)> = Vec::new();
     for interval in intervals {
-        if let Some((_, end)) = merged.last_mut() {
-            if interval.0 <= *end + 1.0 {
-                *end = end.max(interval.1);
-                continue;
-            }
+        if let Some((_, end)) = merged.last_mut()
+            && interval.0 <= *end + 1.0
+        {
+            *end = end.max(interval.1);
+            continue;
         }
         merged.push(interval);
     }

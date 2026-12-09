@@ -9,4 +9,5 @@ pub mod pdfium_extract;
 pub mod policy;
 pub mod preview;
 pub mod sidecar;
+pub mod toc_links;
 pub mod validate;

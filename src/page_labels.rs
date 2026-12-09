@@ -32,7 +32,7 @@ fn collect_ranges(
         let values = resolve(document, nums)?
             .as_array()
             .map_err(|_| "PageLabels Nums is not an array".to_string())?;
-        for pair in values.chunks_exact(2) {
+        for pair in values.as_chunks::<2>().0 {
             let first_index = resolve(document, &pair[0])?
                 .as_i64()
                 .map_err(|_| "PageLabels index is not an integer".to_string())?;

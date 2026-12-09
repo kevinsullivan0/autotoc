@@ -1,4 +1,7 @@
-use crate::extract::{ExtractionBackend, RawLine, merge_fragments};
+use crate::{
+    extract::{ExtractionBackend, RawLine, merge_fragments},
+    toc_links::{intersect_crop_and_media, pdf_rect_to_visual},
+};
 use pdfium_render::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +26,61 @@ struct Fragment {
     pending_space: bool,
 }
 
+fn pdf_rect_array(rect: PdfRect) -> [f64; 4] {
+    let x0 = rect.left().value as f64;
+    let y0 = rect.bottom().value as f64;
+    let x1 = rect.right().value as f64;
+    let y1 = rect.top().value as f64;
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+fn quad_rect_array(quad: PdfQuadPoints) -> [f64; 4] {
+    let x0 = quad.left().value as f64;
+    let y0 = quad.bottom().value as f64;
+    let x1 = quad.right().value as f64;
+    let y1 = quad.top().value as f64;
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+/// Return `(visible_box, rotation_degrees, visual_width, visual_height)` for a PDFium page.
+/// PDFium object/character bounds are in unrotated, unshifted PDF user space while
+/// `page.width()` / `page.height()` are in cropped and rotated visual space.
+fn page_box_and_rotation(page: &PdfPage) -> ([f64; 4], i64, f64, f64) {
+    let rotation = match page.rotation() {
+        Ok(PdfPageRenderRotation::Degrees90) => 90,
+        Ok(PdfPageRenderRotation::Degrees180) => 180,
+        Ok(PdfPageRenderRotation::Degrees270) => 270,
+        _ => 0,
+    };
+    let raw_w = page.width().value as f64;
+    let raw_h = page.height().value as f64;
+    let fallback = if matches!(rotation, 90 | 270) {
+        [0.0, 0.0, raw_h, raw_w]
+    } else {
+        [0.0, 0.0, raw_w, raw_h]
+    };
+    let media = page
+        .boundaries()
+        .media()
+        .ok()
+        .map(|b| pdf_rect_array(b.bounds))
+        .unwrap_or(fallback);
+    let crop = page
+        .boundaries()
+        .crop()
+        .ok()
+        .map(|b| pdf_rect_array(b.bounds));
+    let visible = intersect_crop_and_media(crop, media);
+    let w = (visible[2] - visible[0]).abs().max(1.0);
+    let h = (visible[3] - visible[1]).abs().max(1.0);
+    let (visual_w, visual_h) = if matches!(rotation, 90 | 270) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    (visible, rotation, visual_w, visual_h)
+}
+
 fn finish_fragment(
     fragment: Option<Fragment>,
     output: &mut Vec<RawLine>,
@@ -30,22 +88,22 @@ fn finish_fragment(
     page_width: f64,
     page_height: f64,
 ) {
-    if let Some(fragment) = fragment {
-        if !fragment.text.trim().is_empty() {
-            output.push(RawLine {
-                page: page_number,
-                text: fragment.text,
-                x0: fragment.x0,
-                x1: fragment.x1,
-                top: fragment.top,
-                bottom: fragment.bottom,
-                page_width,
-                page_height,
-                font: fragment.font,
-                size: fragment.size,
-                ink_density: None,
-            });
-        }
+    if let Some(fragment) = fragment
+        && !fragment.text.trim().is_empty()
+    {
+        output.push(RawLine {
+            page: page_number,
+            text: fragment.text,
+            x0: fragment.x0,
+            x1: fragment.x1,
+            top: fragment.top,
+            bottom: fragment.bottom,
+            page_width,
+            page_height,
+            font: fragment.font,
+            size: fragment.size,
+            ink_density: None,
+        });
     }
 }
 
@@ -67,20 +125,30 @@ pub struct VisualRegion {
 
 impl PdfiumBackend {
     pub fn discover() -> Option<PathBuf> {
-        if let Some(path) = env::var_os("AUTOTOC_PDFIUM_LIB").map(PathBuf::from) {
-            if path.is_file() {
-                return Some(path);
-            }
+        let lib_name = Pdfium::pdfium_platform_library_name();
+        if let Some(path) = env::var_os("AUTOTOC_PDFIUM_LIB").map(PathBuf::from)
+            && path.is_file()
+        {
+            return Some(path);
         }
-        if let Ok(executable) = env::current_exe() {
-            if let Some(directory) = executable.parent() {
-                let path = directory.join(Pdfium::pdfium_platform_library_name());
-                if path.is_file() {
-                    return Some(path);
+        if let Ok(executable) = env::current_exe()
+            && let Some(directory) = executable.parent()
+        {
+            let sibling = directory.join(&lib_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            // When invoked as `<repo>/target/{debug,release}/autotoc` (or from
+            // `target/<triple>/{debug,release}` / test binaries in `deps/`) outside
+            // the repo root, also probe ancestor `vendor/pdfium/lib`.
+            for ancestor in directory.ancestors().skip(1).take(4) {
+                let candidate = ancestor.join("vendor/pdfium/lib").join(&lib_name);
+                if candidate.is_file() {
+                    return Some(candidate);
                 }
             }
         }
-        let local = PathBuf::from("vendor/pdfium/lib").join(Pdfium::pdfium_platform_library_name());
+        let local = PathBuf::from("vendor/pdfium/lib").join(&lib_name);
         local.is_file().then_some(local)
     }
 
@@ -122,15 +190,21 @@ impl PdfiumBackend {
             let document = pdfium
                 .load_pdf_from_file(pdf, None)
                 .map_err(|error| error.to_string())?;
+            let page_count = document.pages().len() as u32;
+            if first_page > page_count {
+                return Err(format!(
+                    "requested start page {first_page}, but the PDF has {page_count} pages"
+                ));
+            }
+            let effective_last = last_page.min(page_count);
         let mut regions = Vec::new();
-        for page_number in first_page..=last_page {
+        for page_number in first_page..=effective_last {
             let page = document
                 .pages()
                 .get((page_number - 1) as PdfPageIndex)
                 .map_err(|error| error.to_string())?;
-            let width = page.width().value as f64;
-            let height = page.height().value as f64;
-            let mut table_paths = Vec::new();
+            let (page_box, rotation, width, height) = page_box_and_rotation(&page);
+            let mut table_paths: Vec<(f64, f64, f64, f64)> = Vec::new();
             for object in page.objects().iter() {
                 let classified = match &object {
                     PdfPageObject::Image(_) => {
@@ -162,12 +236,14 @@ impl PdfiumBackend {
                     }
                     PdfPageObject::Path(_) => {
                         if let Ok(bounds) = object.bounds() {
-                            let object_width = bounds.width().value as f64;
-                            let object_height = bounds.height().value as f64;
+                            let (vx0, vtop, vx1, vbot) =
+                                pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
+                            let object_width = vx1 - vx0;
+                            let object_height = vbot - vtop;
                             if (object_width >= width * 0.08 && object_height <= 3.0)
                                 || (object_height >= height * 0.04 && object_width <= 3.0)
                             {
-                                table_paths.push(bounds);
+                                table_paths.push((vx0, vtop, vx1, vbot));
                             }
                         }
                         None
@@ -178,7 +254,9 @@ impl PdfiumBackend {
                     continue;
                 };
                 let bounds = object.bounds().map_err(|error| error.to_string())?;
-                let area = bounds.width().value as f64 * bounds.height().value as f64;
+                let (vx0, vtop, vx1, vbot) =
+                    pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
+                let area = (vx1 - vx0) * (vbot - vtop);
                 if area < width * height * 0.005 {
                     continue;
                 }
@@ -190,32 +268,30 @@ impl PdfiumBackend {
                 regions.push(VisualRegion {
                     page: page_number,
                     kind: kind.into(),
-                    x0: bounds.left().value as f64,
-                    x1: bounds.right().value as f64,
-                    top: height - bounds.top().value as f64,
-                    bottom: height - bounds.bottom().value as f64,
+                    x0: vx0,
+                    x1: vx1,
+                    top: vtop,
+                    bottom: vbot,
                     evidence: vec![evidence],
                 });
             }
             if table_paths.len() >= 4 {
                 let x0 = table_paths
                     .iter()
-                    .map(|bounds| bounds.left().value as f64)
+                    .map(|(vx0, _, _, _)| *vx0)
                     .fold(f64::INFINITY, f64::min);
                 let x1 = table_paths
                     .iter()
-                    .map(|bounds| bounds.right().value as f64)
+                    .map(|(_, _, vx1, _)| *vx1)
                     .fold(f64::NEG_INFINITY, f64::max);
-                let top = height
-                    - table_paths
-                        .iter()
-                        .map(|bounds| bounds.top().value as f64)
-                        .fold(f64::NEG_INFINITY, f64::max);
-                let bottom = height
-                    - table_paths
-                        .iter()
-                        .map(|bounds| bounds.bottom().value as f64)
-                        .fold(f64::INFINITY, f64::min);
+                let top = table_paths
+                    .iter()
+                    .map(|(_, vtop, _, _)| *vtop)
+                    .fold(f64::INFINITY, f64::min);
+                let bottom = table_paths
+                    .iter()
+                    .map(|(_, _, _, vbot)| *vbot)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 regions.push(VisualRegion {
                     page: page_number,
                     kind: "table".into(),
@@ -361,19 +437,19 @@ impl ExtractionBackend for PdfiumBackend {
                 .load_pdf_from_file(pdf, None)
                 .map_err(|error| format!("PDFium cannot open {}: {error}", pdf.display()))?;
             let page_count = document.pages().len() as u32;
-            if last_page > page_count {
+            if first_page > page_count {
                 return Err(format!(
-                    "requested page {last_page}, but the PDF has {page_count} pages"
+                    "requested start page {first_page}, but the PDF has {page_count} pages"
                 ));
             }
+            let effective_last = last_page.min(page_count);
             let mut result = Vec::new();
-            for page_number in first_page..=last_page {
+            for page_number in first_page..=effective_last {
                 let page = document
                     .pages()
                     .get((page_number - 1) as PdfPageIndex)
                     .map_err(|error| error.to_string())?;
-                let page_width = page.width().value as f64;
-                let page_height = page.height().value as f64;
+                let (page_box, rotation, page_width, page_height) = page_box_and_rotation(&page);
                 let page_start = result.len();
                 let page_text = page.text().map_err(|error| error.to_string())?;
                 for object in page.objects().iter() {
@@ -391,14 +467,16 @@ impl ExtractionBackend for PdfiumBackend {
                         ));
                     }
                     let bounds = text.bounds().map_err(|error| error.to_string())?;
+                    let (x0, top, x1, bottom) =
+                        pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
                     let font = text.font().name();
                     result.push(RawLine {
                         page: page_number,
                         text: content,
-                        x0: bounds.left().value as f64,
-                        x1: bounds.right().value as f64,
-                        top: page_height - bounds.top().value as f64,
-                        bottom: page_height - bounds.bottom().value as f64,
+                        x0,
+                        x1,
+                        top,
+                        bottom,
                         page_width,
                         page_height,
                         font,
@@ -437,10 +515,8 @@ impl ExtractionBackend for PdfiumBackend {
                             .tight_bounds()
                             .or_else(|_| character.loose_bounds())
                             .map_err(|error| error.to_string())?;
-                        let x0 = bounds.left().value as f64;
-                        let x1 = bounds.right().value as f64;
-                        let top = page_height - bounds.top().value as f64;
-                        let bottom = page_height - bounds.bottom().value as f64;
+                        let (x0, top, x1, bottom) =
+                            pdf_rect_to_visual(pdf_rect_array(bounds), page_box, rotation);
                         let font = character.font_name();
                         let size = character.scaled_font_size().value as f64;
                         let starts_new = fragment.as_ref().is_some_and(|current| {

@@ -38,10 +38,10 @@ def validate(data: dict) -> list[str]:
         if line.get("x0", 0) > line.get("x1", 0) or line.get("top", 0) > line.get("bottom", 0):
             errors.append(f"{label}: inverted geometry")
         level = line.get("level")
-        if level is not None and (not isinstance(level, int) or level < 1):
+        if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 1):
             errors.append(f"{label}: invalid hierarchy level")
         confidence = line.get("confidence", -1)
-        if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             errors.append(f"{label}: invalid confidence")
 
     for run in data.get("style_runs", []):
@@ -54,11 +54,18 @@ def validate(data: dict) -> list[str]:
         elif not set(block["source_line_ids"]) <= source_line_ids:
             errors.append(f"{block.get('block_id', '<missing>')}: unknown source_line_id")
 
-    raw_signatures = {(line.get("text"), line.get("page"), line.get("level")) for line in raw}
+    raw_signatures = {(line.get("text"), line.get("page")) for line in raw}
     for candidate in data.get("candidates", []):
-        signature = (candidate.get("text"), candidate.get("page"), candidate.get("level"))
+        label = candidate.get("line_id", "<missing>")
+        signature = (candidate.get("text"), candidate.get("page"))
         if signature not in raw_signatures:
             errors.append(f"policy candidate not present in raw_candidates: {signature}")
+        level = candidate.get("level")
+        if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 1):
+            errors.append(f"{label}: invalid hierarchy level")
+        confidence = candidate.get("confidence", -1)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            errors.append(f"{label}: invalid confidence")
     if not line_ids and raw:
         errors.append("raw candidates are missing line identifiers")
     return errors
