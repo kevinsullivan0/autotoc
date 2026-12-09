@@ -1,6 +1,6 @@
 ---
 name: autotoc
-description: Safely inspect PDFs, infer document structure, generate nested PDF bookmarks, and emit JSONL section sidecars with the local AutoTOC CLI. Use when an agent needs to add or review bookmarks for academic papers, books, legal documents, or OCR-layer PDFs; navigate a PDF by inferred sections; install AutoTOC from its source checkout on macOS; or choose preserve, merge, replace, policy, and bounded OCR options without modifying the source PDF.
+description: Safely inspect PDFs, infer document structure, generate nested PDF bookmarks, add clickable hyperref-style links to in-page tables of contents, and emit JSONL section sidecars with the local AutoTOC CLI. Use when an agent needs to add or review bookmarks or clickable printed-TOC links for academic papers, books, legal documents, or OCR-layer PDFs; navigate a PDF by inferred sections; compose IR/JSONL pipelines; install AutoTOC from its source checkout on macOS; or choose preserve, merge, replace, policy, and bounded OCR options without modifying the source PDF.
 ---
 
 # AutoTOC
@@ -28,39 +28,91 @@ source and supply a trusted PDFium 7763-compatible `libpdfium.so`; they can set
 
 1. Confirm the input PDF and desired output. Never use the input path as the
    output path.
-2. Inspect metadata before inference:
+2. Inspect metadata (and optionally existing bookmarks) before inference:
 
    ```sh
-   autotoc --color never inspect document.pdf
+   autotoc --color never inspect document.pdf --outline
    ```
 
 3. If the document is large or unfamiliar, start with 10–20 representative
    pages. Do not process a whole book merely to explore behavior:
 
    ```sh
-   autotoc --color never infer document.pdf --pages 1-20
+   autotoc --color never infer document.pdf --pages 1-20 --format jsonl
    ```
+
+   You can also preview a PDF directly without writing files:
+
+   ```sh
+   autotoc --color never preview document.pdf --pages 1-20
+   ```
+
+   `--pages` accepts single pages (`5`), ranges (`1-20`), open-ended ranges
+   (`10-`), or `all`.
 
 4. Review candidate titles, pages, levels, uncertainty, and obvious captions,
    headers, equations, or reference-entry false positives. Expand the page range
    only as needed.
 5. Choose an existing-outline mode when `inspect` reports bookmarks:
-   - `--preserve-existing`: copy the original outline unchanged.
+   - `--preserve-existing`: keep the original outline unchanged.
    - `--merge-existing`: retain existing nodes and add nonduplicates.
    - `--replace-existing`: discard the existing outline and use inferred nodes.
    Ask the user before merge or replacement when their intent is unclear.
-6. Generate to an explicit new path and normally request a JSONL sidecar:
+6. If the user wants clickable `hyperref`-style links on an in-page printed
+   Table of Contents, inspect the read-only link plan first:
 
    ```sh
-   autotoc generate document.pdf \
-     --output document_tagged.pdf \
-     --policy publisher \
-     --sidecar document.outline.jsonl
+   autotoc --color never toc-links document.pdf --pages 1-30
    ```
 
-7. Verify that the output exists and inspect it independently when tooling is
+   Verify TOC pages, learned page offsets, and resolved targets. Then pass
+   `--toc-links` to `generate` (use `--toc-link-mode add-missing` by default to
+   preserve existing links, or `--toc-link-mode replace`; choose
+   `--toc-link-style hidden|box|underline`). You can combine `--toc-links` with
+   `--preserve-existing` to add clickable TOC links without changing existing
+   bookmarks.
+
+7. Use `--dry-run --json` when you want a machine-readable plan before writing:
+
+   ```sh
+   autotoc --color never generate document.pdf \
+     --output document_tagged.pdf \
+     --policy publisher \
+     --toc-links \
+     --dry-run \
+     --json
+   ```
+
+8. Generate to an explicit new path and normally request `--json` (for agent
+   summaries) and/or a JSONL sidecar:
+
+   ```sh
+   autotoc --color never generate document.pdf \
+     --output document_tagged.pdf \
+     --policy publisher \
+     --toc-links \
+     --sidecar document.outline.jsonl \
+     --json
+   ```
+
+9. Verify that the output exists and inspect it independently when tooling is
    available. Confirm that the source file still has the same hash for
    high-assurance workflows.
+
+## Compose with stdin and stdout
+
+AutoTOC commands compose cleanly over Unix pipes using `-` and `--format`:
+
+```sh
+autotoc --color never infer document.pdf --pages 1-20 --format ir \
+  | autotoc --color never policy - --policy minimal
+```
+
+- `infer --format json|ir|tree|jsonl` emits raw candidates, `autotoc-ir-v1`,
+  tree preview, or JSONL sidecar records directly to stdout.
+- `validate`, `preview`, `policy`, `sidecar`, and `generate-from-ir` accept `-`
+  to read IR JSON from stdin.
+- `sidecar --output -` and `generate --sidecar -` write JSONL to stdout.
 
 ## Choose policy deliberately
 
@@ -82,7 +134,8 @@ never overwrites the original.
 
 ## Preserve machine-readable output
 
-Use `--color never` when parsing or capturing output. Do not post-process JSON or
+Use `--color never` when parsing or capturing output. Prefer `--json` on
+`generate` and `--format json|ir|jsonl` on `infer`. Do not post-process JSON or
 JSONL with terminal formatting. The sidecar gives agents deterministic section
 ranges, parent relationships, confidence, and source evidence without requiring
 the full PDF context.

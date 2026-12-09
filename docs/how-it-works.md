@@ -91,12 +91,24 @@ Policy also prevents a heading from jumping more than one level deeper than its
 predecessor. Because raw candidates are retained in `autotoc-ir-v1`, a different
 policy can be applied without extracting the PDF again.
 
-## 6. Write a new PDF
+## 6. Write a new PDF (bookmarks and clickable TOC links)
 
 `lopdf` builds the nested outline and destination actions. Each bookmark points
 to its physical page and, when geometry is available, the heading's vertical
-position. Printed page labels remain metadata for display and sidecars; physical
-page numbers remain the unambiguous destination key.
+position (transformed using the target page's `/CropBox` or `/MediaBox`).
+Printed page labels remain metadata for display and sidecars; physical page
+numbers remain the unambiguous destination key.
+
+When `--toc-links` is enabled, AutoTOC also detects printed Table of Contents
+regions (handling single- and two-column layouts, spaced and dense dot leaders,
+split title/page fragments, Roman front-matter numerals, and wrapped multiline
+entries). It resolves destinations by combining PDF `/PageLabels`, matched
+inferred body headings (giving exact `/XYZ` vertical coordinates), and verified
+consecutive page-edge folio offsets when `/PageLabels` are absent. Each
+resolved entry becomes one or more `/Subtype /Link` `/GoTo` annotations mapped
+into the page's `/CropBox`/`/MediaBox` and `/Rotate` coordinate space. Existing
+overlapping link annotations are preserved by default (`--toc-link-mode
+add-missing`) or explicitly replaced (`--toc-link-mode replace`).
 
 AutoTOC serializes the result to a newly created output file. It never modifies
 the source in place. The optional JSONL sidecar contains the selected headings,
@@ -122,7 +134,8 @@ from a born-digital PDF.
 - `src/infer.rs`: document-wide candidate detection and hierarchy.
 - `src/policy.rs`: reversible bookmark-selection policies.
 - `src/ir.rs`: frozen interchange structures.
-- `src/outline_writer.rs`: safe outline injection with `lopdf`.
+- `src/outline_writer.rs`: safe outline injection and atomic PDF writing with `lopdf`.
+- `src/toc_links.rs`: printed TOC region/row detection, folio/heading destination resolution, and clickable `/Link` annotation injection.
 - `src/ocr.rs`: bounded OCRmyPDF orchestration.
 - `src/sidecar.rs`: JSONL navigation records.
 

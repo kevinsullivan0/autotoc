@@ -111,19 +111,32 @@ autotoc generate paper.pdf
 Preview candidates without changing a PDF:
 
 ```sh
-autotoc infer paper.pdf --pages 1-20
+autotoc preview paper.pdf --pages 1-20
+autotoc infer paper.pdf --pages 1-20 --format jsonl
 ```
 
-Choose an explicit output and emit an agent-friendly JSONL sidecar:
+`--pages` accepts single pages (`5`), ranges (`1-20`), open-ended ranges (`10-`), or `all`.
+
+Choose an explicit output, add `hyperref`-style clickable links to an in-page printed Table of Contents, and emit a JSON summary plus agent-friendly JSONL sidecar:
 
 ```sh
 autotoc generate book.pdf \
   --output book_tagged.pdf \
   --policy publisher \
-  --sidecar book.outline.jsonl
+  --toc-links \
+  --sidecar book.outline.jsonl \
+  --json
 ```
 
-Existing bookmarks are never changed implicitly. Choose exactly one of `--preserve-existing`, `--merge-existing`, or `--replace-existing` when the source already has an outline.
+Inspect a read-only clickable TOC link plan before writing:
+
+```sh
+autotoc toc-links book.pdf --pages 1-30 --format summary
+```
+
+By default `--toc-links` uses `--toc-link-mode add-missing` (preserving existing link annotations on TOC pages and only adding missing ones) and `--toc-link-style hidden` (invisible clickable regions with click-invert highlight, like `hyperref[hidelinks]`). Pass `--toc-link-style box` or `--toc-link-style underline` for visible link markers, `--toc-link-mode replace` to replace overlapping TOC links, or `--dry-run` to preview the plan without writing files.
+
+Existing bookmarks are never changed implicitly. Choose exactly one of `--preserve-existing`, `--merge-existing`, or `--replace-existing` when the source already has an outline. Combining `--preserve-existing --toc-links` keeps existing bookmarks untouched while adding clickable in-page TOC links.
 
 Terminal-facing help, previews, warnings, errors, and save confirmations use
 restrained colors when attached to a terminal. JSON, JSONL, pipes, and redirected
@@ -149,7 +162,19 @@ Digital extraction defaults to a one-million-line memory guard. Adjust it with `
 
 ## Inspection and interchange
 
-`autotoc inspect` reports encryption, existing outlines, page count, and PDF page labels. Page labels are also included in JSONL sidecars while physical page numbers remain available for unambiguous navigation.
+`autotoc inspect document.pdf --outline` reports encryption, existing outline count and entries, tagged-PDF structure tree presence, page count, and PDF page labels. Page labels are also included in JSONL sidecars while physical page numbers remain available for unambiguous navigation.
+
+Commands compose over standard input and output using `-` and `--format`:
+
+```sh
+autotoc infer document.pdf --pages 1-20 --format ir \
+  | autotoc validate -
+
+autotoc infer document.pdf --pages 1-20 --format ir \
+  | autotoc policy - --policy minimal
+```
+
+`infer` supports `--format json|ir|tree|jsonl`, `validate`/`preview`/`policy`/`sidecar`/`generate-from-ir` accept `-` for stdin IR JSON, and `sidecar --output -` writes JSONL to stdout.
 
 `autotoc reading-order document.pdf --pages 1-10` emits the versioned
 `autotoc-reading-order-v1` interchange report. It contains stable line IDs, one

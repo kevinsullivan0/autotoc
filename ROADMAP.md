@@ -390,6 +390,8 @@ Status: **Complete**
 - [x] Implement `--merge-existing` with title/page deduplication.
 - [x] Always require a new output file and refuse overwrite.
 - [x] Verify injected bookmarks using independent `pypdf` readback.
+- [x] Add optional `hyperref`-style clickable in-page Table of Contents `/Link` annotations (`--toc-links`, `autotoc toc-links`) with `/CropBox`/`/Rotate` coordinate mapping, existing-link preservation (`add-missing` / `replace`), visual styles (`hidden` / `box` / `underline`), folio-sequence offset fallback, and independent `pypdf` + PDFium readback verification.
+- [x] Add composable stdin/stdout IR/JSONL pipelines (`--format json|ir|tree|jsonl`, `-` stdin/stdout, direct `preview document.pdf`, `inspect --outline`, `generate --dry-run --json`) and eliminate `O(N^2)` document-wide scans in fragment merging and heading inference.
 
 ### JSONL sidecar
 
