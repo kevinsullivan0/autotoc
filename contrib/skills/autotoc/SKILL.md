@@ -11,11 +11,13 @@ existing-outline decisions explicit.
 
 ## Ensure AutoTOC is available
 
-Run `command -v autotoc`. If it is missing:
+Check `command -v autotoc` and `autotoc --version`. These instructions cover
+1.0.0. If the executable is missing, use the following steps.
 
 1. Look for an AutoTOC source checkout containing `scripts/install_macos.sh`.
 2. On macOS, explain that the installer downloads checksum-verified PDFium,
-   builds with locked Rust dependencies, and writes to `~/.local/bin`.
+   builds with Rust 1.88 or newer and locked dependencies, and writes to
+   `~/.local/bin` by default. `AUTOTOC_INSTALL_DIR` selects another location.
 3. Obtain user authorization before downloads or writes outside the checkout.
 4. Run `./scripts/install_macos.sh` from the checkout.
 5. Follow the installer's `$SHELL`-specific PATH instruction if needed.
@@ -27,12 +29,15 @@ source and supply a trusted PDFium 7763-compatible `libpdfium.so`; they can set
 ## Follow the safe workflow
 
 1. Confirm the input PDF and desired output. Never use the input path as the
-   output path.
+   output path. Choose a fresh filename for each sidecar as well.
 2. Inspect metadata (and optionally existing bookmarks) before inference:
 
    ```sh
    autotoc --color never inspect document.pdf --outline
    ```
+
+   Check `encrypted` and `has_signature`. A rewrite requires an unsigned,
+   unencrypted document. The CLI does not validate signatures.
 
 3. If the document is large or unfamiliar, start with 10–20 representative
    pages. Do not process a whole book merely to explore behavior:
@@ -52,7 +57,8 @@ source and supply a trusted PDFium 7763-compatible `libpdfium.so`; they can set
 
 4. Review candidate titles, pages, levels, uncertainty, and obvious captions,
    headers, equations, or reference-entry false positives. Expand the page range
-   only as needed.
+   only as needed. `[check level]` means the heading is plausible but more
+   than one parent fits. Verify the alternatives in the IR.
 5. Choose an existing-outline mode when `inspect` reports bookmarks:
    - `--preserve-existing`: keep the original outline unchanged.
    - `--merge-existing`: retain existing nodes and add nonduplicates.
@@ -65,7 +71,10 @@ source and supply a trusted PDFium 7763-compatible `libpdfium.so`; they can set
    autotoc --color never toc-links document.pdf --pages 1-30
    ```
 
-   Verify TOC pages, learned page offsets, and resolved targets. Then pass
+   Verify TOC pages, page-number ranges and resolved targets. A short
+   inspection may lack evidence from later pages. Check the full plan
+   before writing an abridged volume when full analysis is in scope.
+   Leave unavailable entries unlinked. Then pass
    `--toc-links` to `generate` (use `--toc-link-mode add-missing` by default to
    preserve existing links, or `--toc-link-mode replace`; choose
    `--toc-link-style hidden|box|underline`). You can combine `--toc-links` with
@@ -114,6 +123,13 @@ autotoc --color never infer document.pdf --pages 1-20 --format ir \
   to read IR JSON from stdin.
 - `sidecar --output -` and `generate --sidecar -` write JSONL to stdout.
 
+The IR from `infer --format ir` includes a fingerprint of the source bytes.
+Use `generate-from-ir review.json document.pdf --output reviewed.pdf` to
+apply saved choices. A changed document needs a fresh review. A policy
+override recomputes the selection. The JSONL sidecar covers the selected
+headings, independently of any retained old outline. Use `line_id` and
+`parent_id` to distinguish repeated names.
+
 ## Choose policy deliberately
 
 - Use `publisher` by default for conventional navigation.
@@ -130,7 +146,9 @@ Do not launch OCR during ordinary inspection. Use `--ocr auto` or `--ocr force`
 without `--run-ocr` to show the planned bounded OCR command first. Report the
 page scope and expected CPU cost, then obtain user authorization before adding
 `--run-ocr`. Keep OCR page ranges small; AutoTOC limits a run to 50 pages and
-never overwrites the original.
+never overwrites the original. `--dry-run` prevents execution even if
+`--run-ocr` is present. On a mixed document, check the exact target pages
+listed in `ocr_plan`. The temporary text layer is discarded.
 
 ## Preserve machine-readable output
 

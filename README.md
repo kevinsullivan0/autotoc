@@ -1,223 +1,225 @@
 # AutoTOC
 
-AutoTOC is a local, CPU-only command-line tool that infers a PDF's structure and writes nested bookmarks without modifying the source file. It is designed first for born-digital academic, book, and legal PDFs, with an optional bounded OCR path for scans.
-
-The Rust implementation is usable but still pre-1.0. Detection is deterministic and inspectable; it does not download or call an LLM.
-
-## Project status
-
-AutoTOC is a personal tool shared in case it is useful to others. It is provided
-as-is, on a best-effort basis, with no support, compatibility, release cadence,
-or long-term maintenance commitment. Installation is from source; packaged
-GitHub releases, Cargo publication, and Homebrew distribution are not planned.
-
-## Requirements
-
-- macOS on Apple Silicon or Intel.
-- A Rust toolchain for the one-time source build.
-- Poppler's `pdftohtml` is an optional comparison/fallback backend during development.
-- OCRmyPDF only when `--ocr auto` or `--ocr force` is requested for a scan.
-
-The installer downloads the checksum-verified PDFium library, builds AutoTOC,
-and puts the executable and `libpdfium.dylib` beside one another. Install Poppler
-only if you want the development `--backend poppler` fallback. OCRmyPDF remains
-optional.
-
-Extraction defaults to `--backend auto`: use the bundled PDFium library when available and fall back to Poppler only when installed. `--backend pdfium` and `--backend poppler` make parity tests explicit. `autotoc layout` reports PDFium page-image, vector-figure, table-rule, sidebar, form, and repeated-object regions.
-
-For difficult OCR layers, `--visual-evidence` performs an optional low-resolution CPU render and measures ink density inside each text box relative to the document's body style. It is deliberately off by default because it adds rendering work.
-### Platform support
-
-- **macOS:** supported and tested on Intel; the installer also contains the
-  verified Apple Silicon PDFium path.
-- **Linux:** the Rust code already uses the platform `libpdfium.so` name and is
-  expected to be portable. Linux users must provide their own PDFium shared
-  library compatible with the pinned PDFium 7763 API. Native-library
-  installation and end-to-end behavior have not been tested by this project,
-  so this remains an experimental, self-supported path.
-- **WSL:** follows the Linux path rather than the native Windows path. WSL 2 is
-  expected to behave like Linux and can use the same manually supplied
-  `libpdfium.so`, but is likewise experimental and untested.
-- **Native Windows:** unsupported and untested.
-
-The current source installer and documented installation procedure target
-macOS only. Do not use the macOS installer from Linux or WSL.
-
-### Experimental Linux and WSL installation
-
-Technical users can build AutoTOC without a project-supplied Linux bundle:
-
-1. Install a Rust toolchain.
-2. Obtain a trusted `libpdfium.so` compatible with PDFium API 7763.
-3. Build AutoTOC with `cargo build --locked --release`.
-4. Either place `libpdfium.so` beside the `autotoc` executable or set its
-   absolute path explicitly:
+AutoTOC turns PDF headings into nested bookmarks. It can also make a printed
+table of contents clickable and export a JSONL record for each section.
+It runs locally on the CPU, needs no account or model, and always writes to a
+new file.
 
 ```sh
-export AUTOTOC_PDFIUM_LIB="/absolute/path/to/libpdfium.so"
-./target/release/autotoc inspect document.pdf
+autotoc preview book.pdf --pages 1-20
+autotoc generate book.pdf
 ```
 
-For a persistent installation, copy `autotoc` and `libpdfium.so` into the same
-directory on `PATH`, such as `~/.local/bin`. AutoTOC also checks
-`vendor/pdfium/lib/libpdfium.so` when run from a source checkout. Users are
-responsible for verifying the provenance, checksum, architecture, and libc
-compatibility of their Linux PDFium build.
+The second command analyzes the whole document and saves `book_tagged.pdf`
+beside it. A leading `?` flags a low-confidence heading. `[check level]` marks a
+plausible heading with more than one possible parent.
+If the source already has bookmarks, choose how to handle them before writing.
 
 ## Install on macOS
 
-Clone the repository and run:
+From the source checkout, use Rust 1.88 or newer.
 
 ```sh
 ./scripts/install_macos.sh
+autotoc --version
 ```
 
-By default this installs `autotoc` and `libpdfium.dylib` into
-`~/.local/bin`. A current optimized Intel macOS build is approximately 4 MB for
-the AutoTOC binary plus 7 MB for PDFium, or about 11 MB installed. Exact sizes
-vary by architecture, compiler, and PDFium build.
+The installer verifies the SHA-256 of the pinned PDFium 7763 archive, builds
+with `Cargo.lock` and puts `autotoc` and `libpdfium.dylib` together in
+`~/.local/bin`. The first build can download dependencies. Later runs reuse
+the cached archive after checking it. Set `AUTOTOC_INSTALL_DIR` to choose
+another destination. The installer prints a PATH suggestion when needed and
+leaves shell configuration alone.
 
-If that directory is not already in your shell path, the installer uses
-`$SHELL` to print the appropriate startup file and command. For zsh, it
-recommends adding this to `~/.zshrc`:
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-Open a new terminal and verify the installation with `autotoc --version`.
-
-## Build manually
-
-Rust 1.85 or newer is required because the crate uses the Rust 2024 edition.
+To try the CLI without installing it, run the following from the checkout.
 
 ```sh
+./scripts/bootstrap_pdfium_macos.sh
 cargo build --locked --release
+./target/release/autotoc preview test_fixtures/printed_toc.pdf
 ```
 
-`--locked` requires Cargo to use the exact dependency versions recorded in
-`Cargo.lock`; it fails instead of silently changing the dependency resolution.
-The binary is written to `target/release/autotoc`. A manual installation must
-also keep `vendor/pdfium/lib/libpdfium.dylib` beside the executable.
+The installer recognizes Intel and Apple Silicon. The 1.0.0 local release
+checks ran on Intel macOS. Linux and WSL are experimental. On those systems
+build with `cargo build --locked --release` and supply a trusted, compatible
+`libpdfium.so` beside the executable or set `AUTOTOC_PDFIUM_LIB` to its
+absolute path. Poppler's `pdftohtml` also works as a text backend. Native
+Windows is unsupported.
 
-## Use
-
-Generate bookmarks and save `paper_tagged.pdf` next to the source:
+## Choose what to write
 
 ```sh
-autotoc generate paper.pdf
+autotoc inspect book.pdf --outline
+autotoc generate book.pdf --toc-links --include-contents --dry-run
+autotoc generate book.pdf --toc-links --include-contents \
+  --output book_linked.pdf --sidecar book.jsonl --json
 ```
 
-Preview candidates without changing a PDF:
+`inspect` reports the page count, page labels, outline, encryption status,
+signature indicators and presence of a PDF structure tree. `--dry-run` writes
+no files and never launches OCR. `--json` gives a summary with planned and
+written counts, low-confidence headings, uncertain levels, page-only targets
+and link results.
 
-```sh
-autotoc preview paper.pdf --pages 1-20
-autotoc infer paper.pdf --pages 1-20 --format jsonl
-```
+For a PDF with an existing outline, add exactly one of these flags to both
+the dry run and the write command.
 
-`--pages` accepts single pages (`5`), ranges (`1-20`), open-ended ranges (`10-`), or `all`.
+| Flag | Effect on the copy |
+| --- | --- |
+| `--preserve-existing` | Keep the outline. Combine with `--toc-links` for clickable contents only. |
+| `--merge-existing` | Retain original entries, actions and styles. Add missing headings in reading order where possible. |
+| `--replace-existing` | Use the inferred outline. AutoTOC refuses an empty replacement. |
 
-Choose an explicit output, add `hyperref`-style clickable links to an in-page printed Table of Contents, and emit a JSON summary plus agent-friendly JSONL sidecar:
+AutoTOC refuses to overwrite any PDF or sidecar. It stages each file in its
+destination directory and uses a hard link to publish it without a race.
+Choose a directory on a filesystem that supports hard links. A rewrite is
+blocked for encrypted PDFs and detected signatures. Use an unsigned,
+unencrypted copy when you need new navigation.
 
-```sh
-autotoc generate book.pdf \
-  --output book_tagged.pdf \
-  --policy publisher \
-  --toc-links \
-  --sidecar book.outline.jsonl \
-  --json
-```
+### Pages and depth
 
-Inspect a read-only clickable TOC link plan before writing:
+Use one-based physical PDF pages, such as `--pages 5`, `--pages 1-20`,
+`--pages 10-` or `--pages all`. An end beyond the last page is clipped. A
+range limits analysis and the new bookmarks. The output still contains the
+whole PDF. `generate` and `toc-links` default to all pages, `preview` to
+pages 1–20 and `infer`, `extract`, `reading-order` and `layout` to pages 1–10.
+
+- `--policy publisher` is the PDF default. It favors conventional body headings.
+- `--policy minimal` keeps top-level navigation.
+- `--policy detailed` also includes front matter and finer detail.
+- `--policy custom` allows fine-grained choices. Use `--max-depth 2`,
+  `--include-title`, `--include-abstract`, `--include-contents` or
+  `--exclude-references` to adjust selection. Depth starts at the first
+  visible level, including in excerpts.
+
+### Clickable contents
 
 ```sh
 autotoc toc-links book.pdf --pages 1-30 --format summary
+autotoc toc-links book.pdf --pages all --format json
 ```
 
-By default `--toc-links` uses `--toc-link-mode add-missing` (preserving existing link annotations on TOC pages and only adding missing ones) and `--toc-link-style hidden` (invisible clickable regions with click-invert highlight, like `hyperref[hidelinks]`). Pass `--toc-link-style box` or `--toc-link-style underline` for visible link markers, `--toc-link-mode replace` to replace overlapping TOC links, or `--dry-run` to preview the plan without writing files.
+A short preview can miss evidence on later pages. Check the full plan before
+linking an abridged book. AutoTOC compares printed entries with page labels,
+repeated page numbers and body headings. It leaves uncertain rows unresolved
+when sections are missing or numbering restarts. A wrapped title can have
+several clickable rectangles leading to the same destination.
 
-Existing bookmarks are never changed implicitly. Choose exactly one of `--preserve-existing`, `--merge-existing`, or `--replace-existing` when the source already has an outline. Combining `--preserve-existing --toc-links` keeps existing bookmarks untouched while adding clickable in-page TOC links.
+`--toc-links` adds missing links and keeps existing ones. Use
+`--toc-link-mode replace` to replace overlapping links for resolved entries.
+The default style is `hidden`. Choose `--toc-link-style box` or
+`--toc-link-style underline` for a visible marker. `--include-contents`
+controls the bookmark for the contents page itself.
 
-Terminal-facing help, previews, warnings, errors, and save confirmations use
-restrained colors when attached to a terminal. JSON, JSONL, pipes, and redirected
-output remain plain. `NO_COLOR=1` disables automatic color; use
-`--color auto|always|never` for an explicit choice.
+### Scans and mixed PDFs
 
-### OCR
-
-OCR is never launched unless `--run-ocr` is present. Without it, AutoTOC prints the exact bounded OCRmyPDF command and stops. OCR runs use one CPU worker, have a timeout, and are limited to 50 pages per invocation:
+Preview the OCR work first. OCRmyPDF is optional and required only for execution.
 
 ```sh
-autotoc generate scan.pdf \
-  --pages 1-25 \
-  --ocr auto \
-  --run-ocr \
-  --ocr-timeout 300 \
-  --ocr-max-temp-mib 2048
+autotoc generate scan.pdf --pages 1-10 --ocr auto --dry-run --json
 ```
 
-The OCR result is a temporary intermediate. AutoTOC deletes it and writes bookmarks into a new output PDF; the source is never overwritten.
-
-Digital extraction defaults to a one-million-line memory guard. Adjust it with `--max-lines`. OCR uses one worker by default; `--ocr-jobs` permits an explicit value from 1 through 8 without changing digital extraction concurrency.
-
-## Inspection and interchange
-
-`autotoc inspect document.pdf --outline` reports encryption, existing outline count and entries, tagged-PDF structure tree presence, page count, and PDF page labels. Page labels are also included in JSONL sidecars while physical page numbers remain available for unambiguous navigation.
-
-Commands compose over standard input and output using `-` and `--format`:
+If the plan looks right, authorize that scope explicitly.
 
 ```sh
-autotoc infer document.pdf --pages 1-20 --format ir \
-  | autotoc validate -
-
-autotoc infer document.pdf --pages 1-20 --format ir \
-  | autotoc policy - --policy minimal
+autotoc generate scan.pdf --pages 1-10 --ocr auto --run-ocr \
+  --ocr-jobs 1 --ocr-timeout 300 --ocr-max-temp-mib 2048
 ```
 
-`infer` supports `--format json|ir|tree|jsonl`, `validate`/`preview`/`policy`/`sidecar`/`generate-from-ir` accept `-` for stdin IR JSON, and `sidecar --output -` writes JSONL to stdout.
+In mixed ranges, `auto` targets textless pages with image resources. For an
+entirely textless range it plans the full range. `force` requests OCR for
+every selected page. A run allows at most 50 target pages and defaults to
+one worker. The size limit applies to the temporary OCR output PDF. AutoTOC
+uses that file as evidence, removes it and writes navigation into a copy of
+the original. The copy does not gain a searchable text layer.
 
-`autotoc reading-order document.pdf --pages 1-10` emits the versioned
-`autotoc-reading-order-v1` interchange report. It contains stable line IDs, one
-complete primary sequence, and a complete row-major alternative when competing
-XY-Cut partitions are similarly plausible.
+## Review and reuse
 
-The frozen `autotoc-ir-v1` format supports validation, policy changes, preview, sidecar generation, and bookmark writing without repeating extraction. See [`prototype/schema/README.md`](prototype/schema/README.md).
+For a quick outline in a pipeline, use `infer --format tree` or
+`infer --format jsonl`. Each JSONL line includes a title, level, physical
+page, optional page label, vertical position, parent, inclusive end page,
+confidence and evidence. The line and parent IDs distinguish repeated names.
+A heading can have high detection confidence and an uncertain hierarchy.
+Page-only targets have a null `y`. The sidecar describes the selected
+inference, including when a merge or preservation keeps other bookmarks.
 
-## Development gates
+For a review that can be reapplied without extraction, save the
+[versioned IR](prototype/schema/README.md) at a fresh path.
+
+```sh
+autotoc infer paper.pdf --pages all --format ir > paper.ir.json
+autotoc validate paper.ir.json
+autotoc preview paper.ir.json
+autotoc policy paper.ir.json --policy minimal
+autotoc generate-from-ir paper.ir.json paper.pdf --output paper_reviewed.pdf
+```
+
+New IR files carry a SHA-256 fingerprint. An unchanged copy can move. If its
+bytes change, run inference again. Older IR files use the original path.
+`preview`, `sidecar` and `generate-from-ir` honor the saved selection unless
+you supply a policy override. The [review utility](prototype/README.md)
+can apply manual corrections. IR and JSONL can contain private text and paths.
+
+`infer --format json` returns raw detections. Add `--apply-policy` to see the
+selected candidates. Use `-` to feed IR on stdin or to stream a sidecar on
+stdout. A JSON summary and a JSONL sidecar need different destinations.
+
+```sh
+autotoc infer paper.pdf --pages 1-20 --format ir | autotoc validate -
+autotoc sidecar paper.ir.json --output -
+```
+
+## Diagnose a difficult PDF
+
+`--backend auto` tries PDFium first and can fall back to Poppler. Choose
+`--backend pdfium` or `--backend poppler` to compare them. The default
+`--max-lines` guard is one million lines. `--visual-evidence` adds a
+low-resolution PDFium render for ink density at extra CPU cost.
+
+`extract` shows visual lines, `layout` reports PDFium page objects and
+regions, and `reading-order` gives a primary line sequence and an alternative
+when the layout is ambiguous. Unusual reading order, noisy OCR, image-only
+headings and tables that resemble section lists still merit review.
+See [how it works](docs/how-it-works.md). Set `NO_COLOR=1` or `--color never`
+to disable terminal color. JSON and JSONL are always plain.
+
+## Check the build
+
+Start with the PDFium bootstrap above or install Poppler. From a Python 3.12
+virtual environment, run the following commands in the checkout.
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -m pip install -r prototype/requirements-test.txt
+python3 -m unittest discover -s prototype
 python3 prototype/benchmark.py
-python3 prototype/rust_inference_benchmark.py
 python3 prototype/rust_parity.py
+python3 prototype/rust_inference_benchmark.py
+python3 prototype/verify_release.py
 ```
 
-Synthetic benchmark inputs are small. Real-PDF benchmarks intentionally use bounded page ranges; do not run the complete `test_pdfs` directory casually.
+The installed CLI has no Python dependency. The release checks reopen
+generated PDFs with an independent reader and check bookmark order, hierarchy, destinations,
+sidecars, review edits and clickable contents. They use generated inputs
+and never run real OCR. See the [local benchmark guide](prototype/README.md)
+and [bounded legal checks](docs/legal-validation.md) for optional samples.
 
-Authoritative legal validation is described in
-[`docs/legal-validation.md`](docs/legal-validation.md). The source PDFs are not
-redistributed.
+On macOS, `./scripts/release_local.sh` assembles a host-specific directory
+under `dist/` with PDFium, notices and `SHA256SUMS`. Verify it from inside
+the directory with `shasum -a 256 -c SHA256SUMS`. An identical package is
+reused. Set `AUTOTOC_DIST_DIR` for a separate build.
 
-`prototype/broad_validation.py` runs the opt-in local validation corpus. Its PDF
-directory is intentionally ignored so copyrighted test documents cannot be
-published accidentally; absent files are reported and skipped.
-
-The Python prototype and validation utilities are included in the repository
-but are not runtime dependencies. They preserve the research history, behavioral
-oracle, evaluators, and regression tooling used to develop the Rust CLI.
-
-## How it works
-
-[`docs/how-it-works.md`](docs/how-it-works.md) describes the complete backend:
-PDFium/Poppler extraction, geometry-based reading order, document-wide heading
-inference, policy selection, OCR handling, and safe outline writing.
+AutoTOC is a personal, source-first project provided as-is on a best-effort
+basis. There is no scheduled release, support or compatibility commitment.
+The build and CI scripts do not publish artifacts.
 
 ## Agent skill template
 
 [`contrib/skills/autotoc/SKILL.md`](contrib/skills/autotoc/SKILL.md) is an
 optional, unbundled runbook for coding agents. Agents that support `SKILL.md`
-skills can point at or copy the folder; other agents can use the file directly
+skills can point at or copy the folder. Other agents can use the file directly
 as operating instructions. It covers safe installation, bounded inspection,
 existing-outline choices, OCR authorization, generation, and verification. The
 skill does not contain AutoTOC, PDFium, Python dependencies, or an installer.
@@ -244,4 +246,7 @@ AutoTOC was developed by Kevin Sullivan with assistance from OpenAI GPT-5.6 Sol
 for research, implementation, testing, verification, and documentation. Kevin
 Sullivan set the project direction and selected its final design and licensing.
 
-The remaining work and current evidence are tracked in [`ROADMAP.md`](ROADMAP.md).
+Codex assisted with 1.0.0 development and verification. Gemini 4 Neon helped
+explore optimization strategies on synthetic cases.
+
+The evidence and remaining limitations are tracked in [`ROADMAP.md`](ROADMAP.md).

@@ -1,17 +1,51 @@
 # AutoTOC Roadmap
 
-> Last updated: 2026-07-12
->
-> Current milestone: **Pre-1.0 validation on broader user-provided documents**
->
-> Product goal: a fast, local, CPU-only CLI that generates useful PDF bookmarks automatically, explains uncertain decisions, and optionally requests minimal review.
+## AutoTOC 1.0.0 · 2026-12-23
 
-## Focused pre-1.0 finishing priorities
+The local Rust CLI discovers structure, writes nested bookmarks, links a
+printed contents list and exports section records. Development remains
+source-first. The [changelog](CHANGELOG.md) describes the user-facing
+changes. The [validation guide](prototype/README.md) explains how to
+repeat the portable checks and supply bounded local samples.
 
-Scope: complete these efficiently for a personal, source-first tool. Do not push
-to GitHub or assume that the project will publish bundled releases or accept an
-ongoing maintenance burden. Revisit public distribution choices with the owner
-later.
+### Release evidence
+
+| Check | Observed result |
+| --- | --- |
+| Generated documents | 45 of 45 ordered publisher headings on six fixtures with each backend. Independent readback checked titles, pages and hierarchy. |
+| Additional generated layouts | 12 small bold headings recovered, zero numbered instructions promoted. A three-column abridged book yielded 24 verified bookmarks and links with three missing-page entries left unresolved. |
+| OCR | One authorized four-page synthetic scan recovered the six expected headings. A mixed-document dry run targeted the three scans and skipped the digital page and blank divider. |
+| Two bounded papers | All 43 publisher headings matched across the 20- and 30-page samples. Order and complete normalized titles were checked separately. |
+| Two 20-page textbook excerpts | The old release returned 75 headings for five expected sections. The new release kept the five without the exercises, equations and other extras. |
+| Abridged manual | 327 printed rows, four discontinuous page ranges, 246 verified destinations and 81 unresolved entries. The old build resolved 101 rows, including 41 wrong destinations. Reapplying the new navigation produced identical bytes. |
+| Public legal examples | All 20 expected rule numbers covered across two excerpts. No default headings in a six-page opinion with a repeated stamp. |
+
+These are small, selected examples. The independent readback tests verify
+that the writer implements the plan. They cannot establish that every
+heading or sidebar level is editorially correct. In particular, unnumbered
+image-only pages may have no detected bookmark. In a separate mathematical
+excerpt the strict title matcher accepted eight of nine entries. The ninth
+was on the right page with a punctuation difference. The evaluator and
+thresholds remain unchanged.
+
+### Bounded performance
+
+Intel macOS, release builds with PDFium 7763. Each binary had one warmup,
+then 13 measured runs with alternating order. Times include process startup
+for `infer`. Peak resident memory is from `wait4`. The comparison uses the
+same input, command and measurement method for both binaries.
+
+| Range | 0.1.0 median | 1.0.0 median | 0.1.0 peak RSS median | 1.0.0 peak RSS median |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic contents fixture | 36.6 ms | 33.1 ms | 7.84 MiB | 7.93 MiB |
+| Paper, pages 1–30 | 351.0 ms | 219.4 ms | 17.36 MiB | 16.91 MiB |
+
+The indexed PDFium path also matched a per-object reference on 29,719
+visual lines across generated and local samples. Keep ambiguous cases on
+the original extraction path. The historical process-sampling baselines
+remain available separately.
+
+## Earlier finishing checklist
 
 1. [x] Compose multiline cover titles and same-baseline OCR heading fragments across region boundaries.
 2. [x] Validate bounded ranges from 2–3 authoritative public legal/judicial PDFs obtained outside the private Zotero library.
@@ -106,7 +140,7 @@ Status: **Complete**
 
 Status: **Complete**
 
-Success criterion: improve the inconsistent-typography, legal, two-column, printed-TOC, and OCR fixtures without regressing the strong iOlius and McKenzie results.
+Success criterion: improve the inconsistent-typography, legal, two-column, printed-TOC, and OCR fixtures without regressing either established paper result.
 
 ### 2.1 Internal representation
 
@@ -307,7 +341,7 @@ Example preview:
 
 ## Milestone 7 - Rust implementation
 
-Status: **Complete for the current pre-1.0 scope**
+**Complete for the 1.0.0 scope**
 
 ### Porting gate
 
@@ -322,7 +356,7 @@ Do not begin the production Rust port until:
 - [x] Important failures include understandable reasons.
 - [x] The intermediate representation is versioned and stable.
 
-### Proposed Rust modules
+### Original module plan
 
 ```text
 inspect
@@ -395,57 +429,47 @@ Status: **Complete**
 
 ### JSONL sidecar
 
-- [x] Emit one JSONL record per outline node.
+- [x] Emit one JSONL record per selected heading, independent of retained bookmarks.
 - [x] Include title, level, page, vertical coordinate, and parent.
 - [x] Infer section end pages from the next equal-or-higher-level heading.
 - [x] Include confidence and evidence sources.
 - [x] Include policy membership.
 - [x] Support deterministic section ranges for agents.
 
-Target record:
+An example JSONL record, expanded here for readability
 
 ```json
 {
+  "line_id": "p17-l91",
+  "parent_id": "p16-l74",
+  "source_line_ids": ["p17-l91"],
   "title": "3.2 Experimental setup",
   "level": 2,
   "page": 17,
-  "y": 684.3,
+  "page_label": "15",
+  "y": 108.3,
   "parent": "3 Methods",
   "end_page": 21,
   "confidence": 0.94,
-  "source": ["style_cluster", "numbering", "whitespace"],
-  "policy": ["publisher", "detailed"]
+  "confidence_tier": "high",
+  "hierarchy_confidence": 0.94,
+  "hierarchy_alternatives": [],
+  "page_only": false,
+  "source": ["emphasized font", "numbering depth 2", "large gap above"],
+  "policy": "publisher"
 }
 ```
 
 ## Milestone 9 - CLI and distribution
 
-Status: **Complete for source installation on macOS; test-only CI remains**
+**Complete for source installation on macOS and test-only CI**
 
-Proposed interface:
-
-```text
+```sh
 autotoc inspect document.pdf
-autotoc preview document.pdf
-autotoc generate document.pdf
-autotoc evaluate document.pdf
-```
-
-Typical use:
-
-```text
-autotoc generate paper.pdf
-```
-
-Advanced use:
-
-```text
-autotoc generate book.pdf \
-  --policy publisher \
-  --max-depth 3 \
-  --ocr auto \
-  --review uncertain \
-  --sidecar jsonl
+autotoc preview document.pdf --pages 1-20
+autotoc generate document.pdf --dry-run
+autotoc generate document.pdf --policy publisher --max-depth 3 \
+  --toc-links --sidecar document.outline.jsonl
 ```
 
 Distribution checklist:
@@ -459,7 +483,7 @@ Distribution checklist:
 - [x] Document optional OCR dependencies and execution safeguards.
 - [x] Benchmark bounded startup/runtime and memory on the target older laptop.
 
-## Current benchmark snapshot
+## Earlier benchmark snapshots
 
 These results cover bounded page ranges and are not yet a claim of general accuracy.
 
@@ -474,15 +498,15 @@ These results cover bounded page ranges and are not yet a claim of general accur
 - [x] Suppress recurring book headers, structural examples, and table captions exposed by the new books.
 - [x] Classify pre-TOC cover/series metadata separately from useful front-matter headings.
 - [x] Preserve the original 45/45 synthetic baseline after the broader fixes.
-- [x] Match all 13 Orús bookmarks and all 10 selected Fox body-navigation bookmarks with exact pages and hierarchy.
+- [x] Match all 13 bookmarks on one paper and all 10 selected body-navigation bookmarks on a second paper with exact pages and hierarchy.
 - [x] Compose multiline cover titles and same-baseline OCR heading fragments across region boundaries.
 - [x] Expand validation with genuine legal/judicial PDFs from official U.S. government sources.
 
-### Strong real-world cases
+### Early real-world cases
 
-- [x] iOlius, pages 1-20, publisher policy: 100% precision, recall, page accuracy, and hierarchy accuracy.
-- [x] McKenzie, pages 1-30, publisher policy: 100% precision, recall, page accuracy, and hierarchy accuracy.
-- [x] Nixon, pages 1-14: strong Roman/alphabetic section recovery with useful appendix details.
+- [x] First paper, pages 1–20, publisher policy, 100% precision, recall, page accuracy, and hierarchy accuracy.
+- [x] Second paper, pages 1–30, publisher policy, 100% precision, recall, page accuracy, and hierarchy accuracy.
+- [x] Third paper, pages 1–14, strong Roman/alphabetic section recovery with useful appendix details.
 
 ### Historical synthetic weaknesses now covered by regression fixtures
 
@@ -493,7 +517,7 @@ These results cover bounded page ranges and are not yet a claim of general accur
 - [x] Printed TOC: region detected, entry composition and matching incomplete.
 - [x] OCR scan: searchable layer works, but only half of expected headings are recovered.
 
-## Immediate execution order
+## Completed implementation sequence
 
 1. [x] Add manifest-based aggregate benchmark reporting.
 2. [x] Add whitespace and change-point candidate generation.
@@ -510,14 +534,14 @@ These results cover bounded page ranges and are not yet a claim of general accur
 
 ## Optional future work
 
-This is an idea backlog, not a maintenance promise. The current tool is usable as-is; these items should only be pursued when they solve a concrete document the owner cares about.
+Use a concrete document failure to choose among these ideas. The project has no ongoing maintenance commitment.
 
 - Read tagged-PDF structure trees (`StructTreeRoot`, `H1`-`H6`) as authoritative heading evidence when available.
 - Improve printed-TOC alignment for entries whose wording, ligatures, or page labels differ from body headings.
 - Improve mixed scanned/born-digital and poor-OCR handling while retaining bounded CPU and memory use.
 - Expand multilingual layout support, including right-to-left, CJK, and vertical text.
 - Add targeted fixtures for more legal forms, statutes, court filings, books, and publisher layouts.
-- Harden diagnostics for encrypted, malformed, signed, PDF/A, and unusually encoded PDFs.
+- Expand diagnostics for malformed, PDF/A and unusually encoded PDFs.
 - Smoke-test source installation on clean Apple Silicon, Intel macOS, Linux, and WSL environments; keep Linux PDFium setup user-supplied and documented.
 - Exercise the included agent skill in a real Codex or Claude Code workflow and refine it only if practical failures appear.
 - Update pinned PDFium only for a concrete security or compatibility reason, followed by the bounded regression suite.
@@ -526,13 +550,13 @@ This is an idea backlog, not a maintenance promise. The current tool is usable a
 
 ## Definition of success
 
-The project is ready for general use when a user can run:
+For a digital document with clear structure and no existing outline, a user can run
 
 ```text
 autotoc generate document.pdf
 ```
 
-and receive:
+and expect the following outcomes.
 
 - a new PDF with a coherent, navigable outline;
 - no damage or modifications to the original;

@@ -1,36 +1,43 @@
-# Source-publication readiness
+# Local release checks
 
-This is a minimal audit for a possible source-only GitHub repository. It does
-not authorize or perform publication.
+The project ships as source. A local release check creates no remote tag,
+upload or package publication.
 
-## Ready
+## Build and inspect
 
-- MIT license is present at the repository root.
-- `Cargo.lock` pins Rust dependencies.
-- Local and CI builds use `--locked`.
-- PDFium downloads are checksum-verified and its license/notices are packaged.
-- Linked Rust dependency notices are collected reproducibly for local bundles.
-- `target/`, `dist/`, `vendor/pdfium/`, `tmp/`, Python caches, and all real PDF
-  corpus files/rendered pages under `test_pdfs/` are ignored.
-- Synthetic fixtures remain reproducible from checked-in LaTeX sources.
-- README contains bounded build, use, testing, licensing, and project-status
-  guidance.
-- A repository scan found no credential or private-key material in publishable
-  source paths.
+- Use `cargo build --locked --release` with the checked-in lockfile. The
+  package manifest disables Cargo publication. Its include list limits the
+  source archive to implementation, tests, scripts, documentation and
+  generated fixtures.
+- Follow the [development checks](../README.md#check-the-build). The CI
+  matrix exercises PDFium on macOS and Poppler on Linux. It runs tests
+  without publishing artifacts. A local macOS run cannot verify the remote
+  runners or a Linux PDFium installation.
+- Use `./scripts/release_local.sh` for a local host bundle. On macOS this
+  includes the verified PDFium library, upstream notices, target-specific
+  Rust notices, usage, release notes, project README and MIT license. From
+  the new directory run `shasum -a 256 -c SHA256SUMS`, then `./autotoc
+  --version` and a PDFium preview without `AUTOTOC_PDFIUM_LIB`.
+- An existing, different bundle is left untouched. Use a fresh
+  `AUTOTOC_DIST_DIR` to compare builds.
 
-## Decisions intentionally deferred
+## Check the source boundary
 
-- The repository is source-only: no GitHub binaries, Cargo publication, or
-  Homebrew formula are planned. The artifact workflow has been replaced by
-  test-only CI.
-- Copyright-holder wording is confirmed as `Kevin Sullivan` without a middle
-  initial.
-- Repository name and short description.
+```sh
+git status --short
+git ls-files '*.pdf'
+git diff --cached --check
+cargo package --locked --list
+```
 
-No contribution guide, issue template, support policy machinery, or release
-cadence is warranted for the stated personal, low-maintenance scope.
+Only the eight generated PDFs under `test_fixtures/` belong in the source
+tree. Keep `test_pdfs/` samples, `validation.local.json`, `tmp/`, `target/`,
+`dist/`, downloaded PDFium and interpreter caches out of Git. Inspect new
+paths and staged changes for private sample names, extracted content,
+local machine paths and credentials. Use `--allow-dirty` only for a preliminary
+package listing while preparing changes.
 
-Linux remains a plausible port rather than a supported target. The Rust backend
-already discovers the platform PDFium name, but Linux installation should not be
-advertised until the pinned x86_64 and arm64 native archives have independently
-verified checksums and an end-to-end Linux smoke test.
+Copyright is held by Kevin Sullivan. The historical wrapper is retained as
+a reference. See [licensing](../README.md#licensing) for its relationship
+to the separately installed `pdf.tocgen` program. Distribution channels,
+Windows support and a maintenance schedule remain outside the current scope.

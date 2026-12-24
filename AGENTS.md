@@ -4,7 +4,7 @@
 
 This repository contains **AutoTOC**, a local, CPU-first tool for discovering document structure and adding useful nested bookmarks to PDFs that lack them.
 
-The production implementation is a small pre-1.0 Rust CLI. The Python research
+The production implementation is the Rust 1.0.0 CLI. The Python research
 prototype remains a behavioral oracle. The Rust implementation uses a pinned
 dynamic PDFium 7763 backend, with Poppler retained as an optional oracle and
 fallback. It supports extraction, inference, policy, preview, sidecars,
@@ -26,10 +26,10 @@ Read [ROADMAP.md](ROADMAP.md) before making architectural changes. It contains t
 
 ## Current milestone
 
-**Usable pre-1.0 release with maintenance driven by concrete needs**
+**1.0.0 · source-first release with maintenance driven by concrete needs**
 
-The Rust correctness, distribution, and bounded-performance gates are complete.
-PDFium 7763 is the packaged default backend; Poppler remains an optional oracle
+See `CHANGELOG.md` for the release and `ROADMAP.md` for bounded evidence.
+PDFium 7763 is the packaged default backend. Poppler remains an optional oracle
 and fallback. The Python prototype remains a behavioral oracle.
 
 There is no standing feature or maintenance commitment. For future changes,
@@ -44,6 +44,7 @@ publisher-disjoint corpus exists.
 ```text
 AGENTS.md                       this onboarding guide
 ROADMAP.md                      project status and implementation roadmap
+CHANGELOG.md                    release notes and user-visible changes
 Cargo.toml / Cargo.lock         correctness-first Rust CLI and pinned dependencies
 src/                            Rust IR, validation, policy, preview, and CLI modules
 prototype/
@@ -53,6 +54,8 @@ prototype/
   test_evaluate.py              evaluator unit tests
   validate_ir.py                frozen-IR semantic validator
   review_ir.py                  preview and correction workflow
+  verify_release.py             end-to-end readback and schema checks
+  local_samples.py              opt-in ranges from ignored validation.local.json
   README.md                     prototype usage
 reference/
   autotoc                       original Bash/pdf.tocgen workflow
@@ -66,13 +69,17 @@ test_pdfs/
   **/*.pdf                      private/local samples; always ignored
 ```
 
-Temporary experiment output belongs under `tmp/pdfs/` and must not become part of the product interface.
+Temporary experiment output belongs under `tmp/pdfs/`. Keep sample paths and
+identifiers in ignored `validation.local.json`. Never add a private document
+or its extracted text to a test, public example or release artifact.
 
 ## Important architectural decisions
 
 ### Preserve raw structure
 
-Keep glyph/style runs, words, and visual lines until structure inference is complete. Do not irreversibly trust another parser's paragraph grouping.
+Preserve source lines, coordinates and style evidence through inference. The
+Python oracle can also record words and style runs. Rust currently emits
+line-level IR. Do not rely on another parser's paragraph grouping.
 
 The project tested EdgeParse and found that it can:
 
@@ -144,8 +151,8 @@ Review existing code and tests before reimplementing any of these.
 
 ## Development environment
 
-Use a Python 3 environment with the PDF dependencies documented by the
-prototype. The Codex desktop bundled runtime already provides them.
+Use a Python 3.12 environment with the test dependencies documented by the
+prototype. The production CLI runs independently of Python.
 
 Useful bundled PDF commands include `pdfinfo` and `pdftoppm`.
 
@@ -159,10 +166,18 @@ Set a convenient shell variable if desired:
 PYTHON=python3
 ```
 
-Run all tests:
+Run the portable checks with a Rust 1.88+ toolchain, PDFium or Poppler, and
+Python 3.12 with `prototype/requirements-test.txt` installed.
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 $PYTHON -m unittest discover -s prototype -v
+$PYTHON prototype/benchmark.py
+$PYTHON prototype/rust_parity.py
+$PYTHON prototype/rust_inference_benchmark.py
+$PYTHON prototype/verify_release.py
 ```
 
 Run a bounded inference sample:
