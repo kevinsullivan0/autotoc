@@ -15,10 +15,25 @@ fi
 
 cd "$root"
 ./scripts/bootstrap_pdfium_macos.sh
-cargo build --locked --release
+target_dir=${CARGO_TARGET_DIR:-target}
+cargo build --locked --release --target-dir "$target_dir"
 mkdir -p "$destination"
-cp target/release/autotoc "$destination/autotoc"
-cp vendor/pdfium/lib/libpdfium.dylib "$destination/libpdfium.dylib"
+for name in autotoc libpdfium.dylib; do
+    path="$destination/$name"
+    if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+        printf 'refusing to replace a symlink or non-file at %s\n' "$path" >&2
+        exit 1
+    fi
+done
+
+# Stage both files before replacing either one. A running executable can
+# finish using the original inode while subsequent invocations use the new one.
+stage=$(mktemp -d "$destination/.autotoc-install-XXXXXX")
+trap 'rm -f "$stage/autotoc" "$stage/libpdfium.dylib"; rmdir "$stage"' EXIT
+install -m 755 "$target_dir/release/autotoc" "$stage/autotoc"
+install -m 755 vendor/pdfium/lib/libpdfium.dylib "$stage/libpdfium.dylib"
+mv -f "$stage/libpdfium.dylib" "$destination/libpdfium.dylib"
+mv -f "$stage/autotoc" "$destination/autotoc"
 
 printf 'installed AutoTOC and PDFium in %s\n' "$destination"
 shell_name=${SHELL:-}

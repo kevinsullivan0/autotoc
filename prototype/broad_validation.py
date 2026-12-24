@@ -12,22 +12,13 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+from local_samples import samples
+
 from evaluate import Entry, evaluate, normalize_title, read_outline, similarity
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PDFS = ROOT / "test_pdfs" / "broad_validation"
 BINARY = ROOT / "target" / "debug" / "autotoc"
-CASES = [
-    ("pleasant", "Pleasant - 2006 - The Science behind the Three Sisters Mound System.pdf", 1, 9),
-    ("orus", "Orus - 2014 - A Practical Introduction to Tensor Networks Matrix Product States and Projected Entangled Pair Stat.pdf", 1, 15),
-    ("lund", "Lund et al. - 2023 - ChatGPT and a New Academic Reality Artificial Intelligence-Written Research Papers and the Ethics o.pdf", 1, 15),
-    ("fox", "Fox et al. - 2026 - Semiclassical Gravity Efficiently Solves $mathsf{NP}$-Complete Problems.pdf", 1, 15),
-    ("hatcher-front", "Allen Hatcher - Algebraic Topology.pdf", 1, 15),
-    ("field-emitters", "2017 - Field emitters.pdf", 1, 15),
-    ("hall-front", "Hall - 2013 - Quantum Theory for Mathematicians.pdf", 1, 15),
-    ("greensite-front", "Greensite - Lecture Notes on Quantum Mechanics.pdf", 1, 15),
-]
 
 
 def run_json(*arguments: str) -> object:
@@ -36,22 +27,6 @@ def run_json(*arguments: str) -> object:
             [str(BINARY), *arguments], check=True, capture_output=True, text=True
         ).stdout
     )
-
-
-def selected(candidates: list[dict]) -> list[Entry]:
-    entries = [
-        Entry(item["text"], item["page"], item.get("level") or 1)
-        for item in candidates
-        if item.get("role", "heading")
-        not in {"document_title", "abstract", "contents", "detail"}
-    ]
-    result = []
-    previous = 0
-    for item in entries:
-        level = 1 if not previous else min(item.level, previous + 1)
-        result.append(Entry(item.title, item.page, level))
-        previous = level
-    return result
 
 
 def policy_truth(truth: list[Entry], candidates: list[dict]) -> tuple[list[Entry], list[dict]]:
@@ -101,16 +76,16 @@ def main() -> None:
         "backend": "pdfium",
         "cases": [],
     }
-    for identifier, filename, first, last in CASES:
-        pdf = PDFS / filename
+    for identifier, pdf, first, last in samples("broad"):
         if not pdf.exists():
             report["cases"].append({"id": identifier, "status": "missing"})
             continue
         inspection = run_json("inspect", str(pdf))
-        candidates = run_json(
-            "infer", str(pdf), "--pages", f"{first}-{last}", "--backend", "pdfium"
+        ir = run_json(
+            "infer", str(pdf), "--pages", f"{first}-{last}", "--backend", "pdfium", "--format", "ir"
         )
-        assert isinstance(inspection, dict) and isinstance(candidates, list)
+        candidates = ir["raw_candidates"]
+        predictions = [Entry(c["text"], c["page"], c["level"]) for c in ir["candidates"]]
         titles = [item["text"] for item in candidates]
         normalized = ["".join(character.lower() for character in title if character.isalnum()) for title in titles]
         duplicates = sorted(title for title, count in Counter(normalized).items() if title and count > 1)
@@ -121,13 +96,12 @@ def main() -> None:
             "document_pages": inspection["page_count"],
             "has_outline": inspection["has_outline"],
             "candidate_count": len(candidates),
-            "selected_count": len(selected(candidates)),
+            "selected_count": len(predictions),
             "roles": dict(sorted(Counter(item.get("role", "heading") for item in candidates).items())),
             "duplicate_normalized_titles": duplicates,
         }
         if inspection["has_outline"]:
             truth = read_outline(pdf, first, last)
-            predictions = selected(candidates)
             raw_metrics = evaluate(truth, predictions)
             filtered_truth, intentional = policy_truth(truth, candidates)
             metrics = evaluate(filtered_truth, predictions)

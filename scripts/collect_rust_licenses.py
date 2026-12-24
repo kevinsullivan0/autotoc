@@ -26,21 +26,23 @@ def manifest_directory(url: str) -> Path:
 
 
 def main() -> None:
-    metadata = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--locked", "--format-version", "1"],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
+    if OUTPUT.exists() or OUTPUT.is_symlink():
+        raise SystemExit(f"refusing to replace an existing directory: {OUTPUT}")
     host = next(
         line.split(":", 1)[1].strip()
         for line in subprocess.run(
             ["rustc", "-vV"], check=True, capture_output=True, text=True
         ).stdout.splitlines()
         if line.startswith("host:")
+    )
+    metadata = json.loads(
+        subprocess.run(
+            ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
     )
     tree = subprocess.run(
         [
@@ -66,8 +68,6 @@ def main() -> None:
         for line in tree.splitlines()
         if len(parts := line.split()) >= 2 and parts[1].startswith("v")
     }
-    if OUTPUT.exists():
-        shutil.rmtree(OUTPUT)
     OUTPUT.mkdir(parents=True)
     missing: list[str] = []
     packages = [
@@ -77,9 +77,13 @@ def main() -> None:
     ]
     for package in sorted(packages, key=lambda item: (item["name"], item["version"])):
         source = manifest_directory(package["manifest_path"])
-        files = sorted({path for pattern in PATTERNS for path in source.glob(pattern) if path.is_file()})
+        files = sorted(
+            {path for pattern in PATTERNS for path in source.glob(pattern) if path.is_file()}
+        )
         if not files:
-            missing.append(f"{package['name']} {package['version']} ({package.get('license') or 'unknown'})")
+            missing.append(
+                f"{package['name']} {package['version']} ({package.get('license') or 'unknown'})"
+            )
             continue
         destination = OUTPUT / f"{package['name']}-{package['version']}"
         destination.mkdir()

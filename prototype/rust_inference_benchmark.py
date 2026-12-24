@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate native Rust/Poppler inference directly against manifest v2."""
+"""Evaluate native Rust publisher selections directly against manifest v2."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ DEFAULT_BASELINE = ROOT / "prototype" / "baseline.rust.synthetic.json"
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target" / "debug" / "autotoc")
+    parser.add_argument("--backend", choices=("auto","pdfium","poppler"), default="auto")
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     parser.add_argument("--write-baseline", action="store_true")
     args = parser.parse_args()
@@ -29,11 +30,11 @@ def main() -> None:
         pdf = ROOT / "test_fixtures" / fixture["pdf"]
         page_count = len(PdfReader(pdf).pages)
         completed = subprocess.run(
-            [str(args.binary.resolve()), "infer", str(pdf), "--pages", f"1-{page_count}"],
+            [str(args.binary.resolve()), "infer", str(pdf), "--pages", f"1-{page_count}", "--backend", args.backend, "--apply-policy"],
             check=True, capture_output=True, text=True,
         )
         candidates = json.loads(completed.stdout)
-        predictions = [Entry(item["text"], item["page"], item.get("level") or 1) for item in candidates if item.get("role", "heading") == "heading"]
+        predictions = [Entry(item["text"], item["page"], item.get("level") or 1) for item in candidates]
         result = {"id": fixture["id"], **evaluate(expected_entries(fixture["outline"]), predictions)}
         results.append(result)
     matched = sum(item["matched_count"] for item in results)

@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import statistics
 import subprocess
 import time
 from pathlib import Path
+
+from local_samples import samples
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +45,50 @@ def measure(command: list[str]) -> dict:
     return {"seconds": time.perf_counter() - started, "peak_rss_mib": peak_kib / 1024}
 
 
+def measure_pdfium(command: list[str]) -> dict:
+    """Read peak RSS at exit. Sampling ps misses short in-process PDFium runs."""
+    started = time.perf_counter()
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL) as process:
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+        if process.returncode:
+            raise RuntimeError(f"command failed with {process.returncode}")
+    mib = usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)
+    return {"seconds": time.perf_counter() - started, "peak_rss_mib": mib}
+
+
+def compare_binaries(previous: Path, current: Path, cases: list, count: int) -> None:
+    """Compare like-for-like runs without overwriting historical ps baselines."""
+    results = []
+    failures = []
+    for name, pdf, pages in cases:
+        binaries = {"previous": previous, "current": current}
+        samples = {key: [] for key in binaries}
+        for i in range(count + 1):
+            # Discard a single warmup for each binary and alternate the order.
+            for key in (list(binaries) if i % 2 else list(reversed(binaries))):
+                command = [str(binaries[key].resolve()), "infer", str(pdf), "--pages", pages, "--backend", "pdfium"]
+                sample = measure_pdfium(command)
+                if i:
+                    samples[key].append(sample)
+        row = {"name": name, "pages": pages}
+        for metric in ("seconds", "peak_rss_mib"):
+            values = {
+                key: statistics.median(run[metric] for run in measurements)
+                for key, measurements in samples.items()
+            }
+            row[metric] = values
+            if values["current"] > values["previous"] * 1.30:
+                failures.append(f"{name} {metric} regressed over 30%")
+        results.append(row)
+    print(json.dumps({
+        "schema_version": "autotoc-paired-pdfium-v1", "runs": count,
+        "results": results, "passed": not failures, "failures": failures,
+    }, indent=2))
+    if failures:
+        raise SystemExit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target" / "release" / "autotoc")
@@ -48,11 +96,25 @@ def main() -> None:
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     parser.add_argument("--write-baseline", action="store_true")
     parser.add_argument("--backend", choices=("pdfium", "poppler", "auto"), default="pdfium")
+    parser.add_argument("--compare-binary", type=Path, help="Compare to a previous PDFium binary using wait4 peak RSS")
+    parser.add_argument("--sample", type=Path, help="Include a local PDF in paired mode (first 30 pages only)")
     args = parser.parse_args()
-    cases = [
-        ("synthetic_printed_toc", ROOT / "test_fixtures" / "printed_toc.pdf", "1-10"),
-        ("real_mckenzie", ROOT / "test_pdfs" / "McKenzie - 2026 - Emergence from physics to biology, sociology, and computer science.pdf", "1-30"),
-    ]
+    if args.runs <= 0:
+        parser.error("--runs must be positive")
+    if args.sample and not args.compare_binary:
+        parser.error("--sample requires --compare-binary")
+    if args.compare_binary:
+        if args.write_baseline or args.backend != "pdfium" or not hasattr(os, "wait4"):
+            parser.error("paired mode requires PDFium and wait4 without --write-baseline")
+        paired = [("synthetic_printed_toc", ROOT / "test_fixtures" / "printed_toc.pdf", "1-10")]
+        if args.sample:
+            paired.append(("local_sample", args.sample, "1-30"))
+        compare_binaries(args.compare_binary, args.binary, paired, args.runs)
+        return
+    cases = [("synthetic_printed_toc", ROOT / "test_fixtures" / "printed_toc.pdf", "1-10")]
+    cases.extend(
+        (label, pdf, f"{first}-{last}") for label, pdf, first, last in samples("performance")
+    )
     results = []
     for name, pdf, pages in cases:
         runs = [measure([str(args.binary), "infer", str(pdf), "--pages", pages, "--backend", args.backend]) for _ in range(args.runs)]
