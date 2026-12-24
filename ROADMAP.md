@@ -31,14 +31,19 @@ thresholds remain unchanged.
 ### Bounded performance
 
 Intel macOS, release builds with PDFium 7763. Each binary had one warmup,
-then 13 measured runs with alternating order. Times include process startup
-for `infer`. Peak resident memory is from `wait4`. The comparison uses the
-same input, command and measurement method for both binaries.
+then 13 measured `infer` runs or five measured `toc-links` runs with
+alternating order. Times include process startup. Peak resident memory is
+from `wait4`. Each pair used the same input, command and measurement method.
 
-| Range | 0.1.0 median | 1.0.0 median | 0.1.0 peak RSS median | 1.0.0 peak RSS median |
+| Command and range | 0.1.0 median | 1.0.0 median | 0.1.0 peak RSS median | 1.0.0 peak RSS median |
 | --- | ---: | ---: | ---: | ---: |
-| Synthetic contents fixture | 36.6 ms | 33.1 ms | 7.84 MiB | 7.93 MiB |
-| Paper, pages 1–30 | 351.0 ms | 219.4 ms | 17.36 MiB | 16.91 MiB |
+| Infer on the synthetic contents fixture | 34.5 ms | 31.3 ms | 7.67 MiB | 7.56 MiB |
+| Infer on a paper, pages 1–30 | 364.1 ms | 220.4 ms | 16.75 MiB | 14.41 MiB |
+| Plan links in the abridged manual, all 221 pages | 3.97 s | 1.99 s | 310.76 MiB | 147.36 MiB |
+
+The full link plan emits JSON and writes no PDF. Generation uses more
+memory because it must retain the complete document. A 131-page generated
+fixture checks text, ink measurements and the line limit across cache resets.
 
 The indexed PDFium path also matched a per-object reference on 29,719
 visual lines across generated and local samples. Keep ambiguous cases on

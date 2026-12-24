@@ -1,3 +1,4 @@
+mod navigation_metadata;
 use autotoc::{
     extract::{ExtractionBackend, PopplerBackend},
     infer,
@@ -14,6 +15,7 @@ use autotoc::{
 };
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use lopdf::Document as PdfDocument;
+use navigation_metadata::NavigationMetadata;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -505,25 +507,24 @@ fn read_ir(path: &Path) -> Result<Document, String> {
 
 /// Compute the review fingerprint over the same bytes parsed for metadata.
 /// Other commands avoid the hash entirely.
-fn load_for_review(input: &Path) -> Result<(PdfDocument, String), String> {
+fn read_for_review(input: &Path) -> Result<(Vec<u8>, String), String> {
     use sha2::{Digest, Sha256};
     let bytes = fs::read(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
-    let pdf = PdfDocument::load_mem(&bytes).map_err(|e| format!("cannot read PDF: {e}"))?;
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(&bytes) {
         write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
-    Ok((pdf, hex))
+    Ok((bytes, hex))
 }
 
 fn reviewed_source(document: &Document, input: &Path) -> Result<PdfDocument, String> {
     if let Some(expected) = document.extra.get("source_sha256") {
-        let (pdf, actual) = load_for_review(input)?;
+        let (bytes, actual) = read_for_review(input)?;
         if expected.as_str() != Some(&actual) {
             return Err("IR source PDF has changed or does not match. Run infer again before applying this review".into());
         }
-        return Ok(pdf);
+        return PdfDocument::load_mem(&bytes).map_err(|e| format!("cannot read PDF: {e}"));
     }
     // Older Rust and Python producers have a path but no fingerprint.
     if Path::new(&document.pdf) != input
@@ -535,8 +536,7 @@ fn reviewed_source(document: &Document, input: &Path) -> Result<PdfDocument, Str
 }
 
 fn pdf_page_count(input: &Path) -> Result<u32, String> {
-    let pdf = PdfDocument::load(input).map_err(|error| error.to_string())?;
-    page_count(&pdf)
+    page_count(NavigationMetadata::load(input)?.document())
 }
 
 fn page_count(pdf: &PdfDocument) -> Result<u32, String> {
@@ -572,11 +572,13 @@ fn println_stdout(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// With no metadata to export, let the extractor clip an open range to
+/// the last actual page. This avoids parsing a second copy of the PDF.
+/// IR, sidecar and write commands supply the exact page count.
 fn parse_page_range(value: &str, total_pages: Option<u32>) -> Result<(u32, u32), String> {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("all") {
-        let total = total_pages.ok_or("cannot resolve --pages all without PDF page count")?;
-        return Ok((1, total.max(1)));
+        return Ok((1, total_pages.unwrap_or(u32::MAX)));
     }
     if let Some((first, last)) = trimmed.split_once('-') {
         let first_num = first
@@ -584,7 +586,7 @@ fn parse_page_range(value: &str, total_pages: Option<u32>) -> Result<(u32, u32),
             .parse::<u32>()
             .map_err(|error| format!("invalid start page in '{value}': {error}"))?;
         let mut last_num = if last.trim().is_empty() {
-            total_pages.ok_or("open-ended page range requires PDF page count")?
+            total_pages.unwrap_or(u32::MAX)
         } else {
             last.trim()
                 .parse::<u32>()
@@ -617,20 +619,6 @@ fn parse_page_range(value: &str, total_pages: Option<u32>) -> Result<(u32, u32),
         ));
     }
     Ok((single, single))
-}
-
-fn resolve_page_range_for_pdf(value: &str, input: &Path) -> Result<(u32, u32), String> {
-    let trimmed = value.trim();
-    let needs_total = trimmed.eq_ignore_ascii_case("all")
-        || trimmed
-            .split_once('-')
-            .is_some_and(|(_, last)| last.trim().is_empty());
-    let total = if needs_total {
-        Some(pdf_page_count(input)?)
-    } else {
-        None
-    };
-    parse_page_range(trimmed, total)
 }
 
 fn extract_pdf(
@@ -680,6 +668,7 @@ fn extract_pdf(
                         if error.contains("but the PDF has")
                             || error.contains("memory guard")
                             || error.contains("nesting limit")
+                            || error.contains("changed during extraction")
                         {
                             return Err(error);
                         }
@@ -867,8 +856,9 @@ fn run() -> Result<(), String> {
     configure_color(cli.color);
     match cli.command {
         Command::Inspect { input_pdf, outline } => {
-            let pdf = PdfDocument::load(&input_pdf).map_err(|error| error.to_string())?;
-            let labels = page_labels::labels(&pdf)?;
+            let metadata = NavigationMetadata::load(&input_pdf)?;
+            let pdf = metadata.document();
+            let labels = page_labels::labels(pdf)?;
             let catalog = pdf.catalog().ok();
             let has_outline = catalog.and_then(|c| c.get(b"Outlines").ok()).is_some();
             let has_struct_tree = catalog
@@ -877,14 +867,14 @@ fn run() -> Result<(), String> {
             let toc_items = if pdf.is_encrypted() {
                 Vec::new()
             } else {
-                outlines::read(&pdf)?
+                outlines::read(pdf)?
             };
             let inspection = Inspection {
                 pdf: input_pdf.to_string_lossy().into_owned(),
                 version: pdf.version.clone(),
                 page_count: pdf.get_pages().len(),
                 encrypted: pdf.is_encrypted() || pdf.was_encrypted(),
-                has_signature: outline_writer::has_signature(&pdf),
+                has_signature: outline_writer::has_signature(pdf),
                 has_outline,
                 outline_count: toc_items.len(),
                 has_struct_tree,
@@ -902,7 +892,7 @@ fn run() -> Result<(), String> {
             backend,
             visual_evidence,
         } => {
-            let (first, last) = resolve_page_range_for_pdf(&pages, &input_pdf)?;
+            let (first, last) = parse_page_range(&pages, None)?;
             let mut lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             if visual_evidence {
                 add_visual_evidence(&input_pdf, &mut lines, &backend)?;
@@ -928,24 +918,21 @@ fn run() -> Result<(), String> {
             let ((first, last), labels) = if matches!(format, InferFormat::Ir | InferFormat::Jsonl)
                 || (format == InferFormat::Json && apply_policy)
             {
-                let pdf = if format == InferFormat::Ir {
-                    let (pdf, digest) = load_for_review(&input_pdf)?;
+                let metadata = if format == InferFormat::Ir {
+                    let (bytes, digest) = read_for_review(&input_pdf)?;
                     source_sha256 = Some(digest);
-                    pdf
+                    NavigationMetadata::from_bytes(&bytes)?
                 } else {
-                    PdfDocument::load(&input_pdf)
-                        .map_err(|e| format!("cannot read PDF metadata: {e}"))?
+                    NavigationMetadata::load(&input_pdf)?
                 };
-                let count = page_count(&pdf)?;
+                let pdf = metadata.document();
+                let count = page_count(pdf)?;
                 (
                     parse_page_range(&pages, Some(count))?,
-                    page_labels::labels(&pdf)?,
+                    page_labels::labels(pdf)?,
                 )
             } else {
-                (
-                    resolve_page_range_for_pdf(&pages, &input_pdf)?,
-                    BTreeMap::new(),
-                )
+                (parse_page_range(&pages, None)?, BTreeMap::new())
             };
             let mut lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             if visual_evidence {
@@ -1004,12 +991,13 @@ fn run() -> Result<(), String> {
             backend,
             format,
         } => {
-            let pdf = PdfDocument::load(&input_pdf).map_err(|error| error.to_string())?;
-            let page_count = page_count(&pdf)?;
+            let metadata = NavigationMetadata::load(&input_pdf)?;
+            let pdf = metadata.document();
+            let page_count = page_count(pdf)?;
             let (first, last) = parse_page_range(&pages, Some(page_count))?;
             let lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             let candidates = infer::headings(&lines);
-            let labels = page_labels::labels(&pdf)?;
+            let labels = page_labels::labels(pdf)?;
             let mut plan = toc_links::plan_toc_links_in_range(
                 &lines,
                 &candidates,
@@ -1017,7 +1005,7 @@ fn run() -> Result<(), String> {
                 page_count,
                 first..=last,
             );
-            toc_links::annotate_existing_links(&pdf, &mut plan);
+            toc_links::annotate_existing_links(pdf, &mut plan);
             match format {
                 TocLinksFormat::Json => {
                     json_stdout(&plan)?;
@@ -1093,7 +1081,7 @@ fn run() -> Result<(), String> {
             pages,
             max_lines,
         } => {
-            let (first, last) = resolve_page_range_for_pdf(&pages, &input_pdf)?;
+            let (first, last) = parse_page_range(&pages, None)?;
             let library = PdfiumBackend::discover().ok_or(
                 "PDFium library not found; run scripts/bootstrap_pdfium_macos.sh or set AUTOTOC_PDFIUM_LIB",
             )?;
@@ -1112,7 +1100,7 @@ fn run() -> Result<(), String> {
             max_lines,
             backend,
         } => {
-            let (first, last) = resolve_page_range_for_pdf(&pages, &input_pdf)?;
+            let (first, last) = parse_page_range(&pages, None)?;
             let lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             let identifiers: HashMap<usize, String> = lines
                 .iter()
@@ -1174,8 +1162,7 @@ fn run() -> Result<(), String> {
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
             if is_pdf {
-                let pdf_pages = pdf_page_count(&input)?;
-                let (first, last) = parse_page_range(&pages, Some(pdf_pages))?;
+                let (first, last) = parse_page_range(&pages, None)?;
                 let mut lines = extract_pdf(&input, first, last, &backend, max_lines)?;
                 if visual_evidence {
                     add_visual_evidence(&input, &mut lines, &backend)?;
@@ -1585,6 +1572,8 @@ mod tests {
         assert_eq!(parse_page_range("1-10", None).unwrap(), (1, 10));
         assert_eq!(parse_page_range("1-10", Some(3)).unwrap(), (1, 3));
         assert_eq!(parse_page_range("5", None).unwrap(), (5, 5));
+        assert_eq!(parse_page_range("all", None).unwrap(), (1, u32::MAX));
+        assert_eq!(parse_page_range("10-", None).unwrap(), (10, u32::MAX));
         assert_eq!(parse_page_range("all", Some(42)).unwrap(), (1, 42));
         assert_eq!(parse_page_range("10-", Some(42)).unwrap(), (10, 42));
         assert!(parse_page_range("0-5", None).is_err());

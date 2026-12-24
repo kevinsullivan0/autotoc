@@ -286,6 +286,12 @@ impl ExtractionBackend for PopplerBackend {
         if first_page == 0 || last_page < first_page {
             return Err("page range must be ascending and 1-based".into());
         }
+        // pdftohtml accepts signed integers. Larger page numbers can
+        // wrap to a negative value and silently select the entire book.
+        let first_page = i32::try_from(first_page).map_err(|_| {
+            format!("requested start page {first_page} exceeds the Poppler page limit")
+        })?;
+        let last_page = last_page.min(i32::MAX as u32);
         // Family-only XML strips names such as Helvetica-Bold, losing
         // smaller subheadings which rely on weight rather than size.
         let mut child = Command::new("pdftohtml")
@@ -389,6 +395,14 @@ impl PopplerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poppler_rejects_wrapping_start_pages_before_launch() {
+        let error = PopplerBackend::default()
+            .extract(Path::new("unused.pdf"), i32::MAX as u32 + 1, u32::MAX)
+            .unwrap_err();
+        assert!(error.contains("exceeds the Poppler page limit"));
+    }
 
     #[test]
     fn joins_overprinted_accents_without_eating_word_boundaries() {

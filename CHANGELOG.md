@@ -37,6 +37,9 @@ without a source fingerprint can still be applied to the original path.
 - Index unambiguous PDFium text objects once per page. Fall back to the
   original lookup for ambiguous text and geometry. Preserve transformed
   text inside nested forms.
+- Release cached PDFium resources every 64 pages. Avoid loading the full
+  document just to count pages for a preview. Reject page numbers that
+  would otherwise wrap around in Poppler.
 
 ### Building and testing
 

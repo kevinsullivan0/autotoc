@@ -6,7 +6,7 @@ use crate::{
 use object_text::ObjectText;
 use pdfium_render::prelude::*;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::{
     cell::RefCell,
     env,
@@ -186,6 +186,53 @@ impl PdfiumBackend {
         })
     }
 
+    /// PDFium caches resources even after individual pages close. Release
+    /// the document periodically but keep the file handle, so a path rename
+    /// cannot splice pages from a different PDF into an extraction. Callers
+    /// supply ascending page numbers, optionally through u32::MAX.
+    fn visit_pages(
+        &self,
+        pdf: &Path,
+        pages: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(u32, &PdfPage<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        const BATCH: usize = 64;
+        self.with_pdfium(|pdfium| {
+            let file = std::fs::File::open(pdf)
+                .map_err(|err| format!("cannot open {}: {err}", pdf.display()))?;
+            let open = || {
+                pdfium
+                    .load_pdf_from_reader(&file, None)
+                    .map_err(|err| format!("PDFium cannot open {}: {err}", pdf.display()))
+            };
+            let mut document = open()?;
+            let count = document.pages().len() as u32;
+            for (index, number) in pages.into_iter().enumerate() {
+                if number == 0 || (index == 0 && number > count) {
+                    return Err(format!(
+                        "requested start page {number}, but the PDF has {count} pages"
+                    ));
+                }
+                if number > count {
+                    break;
+                }
+                if index > 0 && index.is_multiple_of(BATCH) {
+                    drop(document);
+                    document = open()?;
+                    if document.pages().len() as u32 != count {
+                        return Err("PDF page count changed during extraction".into());
+                    }
+                }
+                let page = document
+                    .pages()
+                    .get((number - 1) as PdfPageIndex)
+                    .map_err(|err| err.to_string())?;
+                visit(number, &page)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn analyze_regions(
         &self,
         pdf: &Path,
@@ -193,24 +240,13 @@ impl PdfiumBackend {
         last_page: u32,
         lines: &[RawLine],
     ) -> Result<Vec<VisualRegion>, String> {
-        self.with_pdfium(|pdfium| {
-            let document = pdfium
-                .load_pdf_from_file(pdf, None)
-                .map_err(|error| error.to_string())?;
-            let page_count = document.pages().len() as u32;
-            if first_page > page_count {
-                return Err(format!(
-                    "requested start page {first_page}, but the PDF has {page_count} pages"
-                ));
-            }
-            let effective_last = last_page.min(page_count);
         let mut regions = Vec::new();
-        for page_number in first_page..=effective_last {
-            let page = document
-                .pages()
-                .get((page_number - 1) as PdfPageIndex)
-                .map_err(|error| error.to_string())?;
-            let (page_box, rotation, width, height) = page_box_and_rotation(&page);
+        let mut by_page: HashMap<u32, Vec<&RawLine>> = HashMap::new();
+        for line in lines {
+            by_page.entry(line.page).or_default().push(line);
+        }
+        self.visit_pages(pdf, first_page..=last_page, |page_number, page| {
+            let (page_box, rotation, width, height) = page_box_and_rotation(page);
             let mut table_paths: Vec<(f64, f64, f64, f64)> = Vec::new();
             for object in page.objects().iter() {
                 let classified = match &object {
@@ -309,11 +345,12 @@ impl PdfiumBackend {
                     evidence: vec![format!("{} aligned vector rules", table_paths.len())],
                 });
             }
-            let sidebar_lines: Vec<_> = lines
-                .iter()
+            let sidebar_lines: Vec<_> = by_page
+                .remove(&page_number)
+                .unwrap_or_default()
+                .into_iter()
                 .filter(|line| {
-                    line.page == page_number
-                        && (line.x1 - line.x0) <= width * 0.30
+                    (line.x1 - line.x0) <= width * 0.30
                         && ((line.x0 + line.x1) / 2.0 <= width * 0.22
                             || (line.x0 + line.x1) / 2.0 >= width * 0.78)
                 })
@@ -341,7 +378,8 @@ impl PdfiumBackend {
                     evidence: vec![format!("{} narrow margin lines", sidebar_lines.len())],
                 });
             }
-        }
+            Ok(())
+        })?;
         let mut occurrences: HashMap<(i64, i64, i64, i64), HashSet<u32>> = HashMap::new();
         for region in &regions {
             if matches!(region.kind.as_str(), "figure" | "form_xobject") {
@@ -370,63 +408,62 @@ impl PdfiumBackend {
                     .push("same object geometry on at least three pages".into());
             }
         }
-            Ok(regions)
-        })
+        Ok(regions)
     }
 
     pub fn annotate_ink_density(&self, pdf: &Path, lines: &mut [RawLine]) -> Result<(), String> {
-        self.with_pdfium(|pdfium| {
-            let document = pdfium
-                .load_pdf_from_file(pdf, None)
+        let mut by_page: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            by_page.entry(line.page).or_default().push(index);
+        }
+        self.visit_pages(pdf, by_page.keys().copied(), |page_number, page| {
+            let target_width = page.width().value.round().max(1.0) as i32;
+            let bitmap = page
+                .render_with_config(
+                    &PdfRenderConfig::new()
+                        .set_target_width(target_width)
+                        .set_maximum_width(4096)
+                        .set_maximum_height(4096),
+                )
                 .map_err(|error| error.to_string())?;
-            let pages: HashSet<u32> = lines.iter().map(|line| line.page).collect();
-            for page_number in pages {
-                let page = document
-                    .pages()
-                    .get((page_number - 1) as PdfPageIndex)
-                    .map_err(|error| error.to_string())?;
-                let target_width = page.width().value.round().max(1.0) as i32;
-                let bitmap = page
-                    .render_with_config(&PdfRenderConfig::new().set_target_width(target_width))
-                    .map_err(|error| error.to_string())?;
-                let pixels = bitmap.as_rgba_bytes();
-                let bitmap_width = bitmap.width().max(1) as usize;
-                let bitmap_height = bitmap.height().max(1) as usize;
-                let page_width = page.width().value.max(1.0) as f64;
-                let page_height = page.height().value.max(1.0) as f64;
-                let scale_x = bitmap_width as f64 / page_width;
-                let scale_y = bitmap_height as f64 / page_height;
-                for line in lines.iter_mut().filter(|line| line.page == page_number) {
-                    let x0 = (line.x0 * scale_x).floor().clamp(0.0, bitmap_width as f64) as usize;
-                    let x1 = (line.x1 * scale_x).ceil().clamp(0.0, bitmap_width as f64) as usize;
-                    let y0 = (line.top * scale_y)
-                        .floor()
-                        .clamp(0.0, bitmap_height as f64) as usize;
-                    let y1 = (line.bottom * scale_y)
-                        .ceil()
-                        .clamp(0.0, bitmap_height as f64) as usize;
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    let mut dark = 0usize;
-                    let mut count = 0usize;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let offset = (y * bitmap_width + x) * 4;
-                            if offset + 2 >= pixels.len() {
-                                continue;
-                            }
-                            let luminance = (pixels[offset] as u32 * 21
-                                + pixels[offset + 1] as u32 * 72
-                                + pixels[offset + 2] as u32 * 7)
-                                / 100;
-                            dark += usize::from(luminance < 180);
-                            count += 1;
+            let pixels = bitmap.as_rgba_bytes();
+            let bitmap_width = bitmap.width().max(1) as usize;
+            let bitmap_height = bitmap.height().max(1) as usize;
+            let page_width = page.width().value.max(1.0) as f64;
+            let page_height = page.height().value.max(1.0) as f64;
+            let scale_x = bitmap_width as f64 / page_width;
+            let scale_y = bitmap_height as f64 / page_height;
+            for &index in &by_page[&page_number] {
+                let line = &mut lines[index];
+                let x0 = (line.x0 * scale_x).floor().clamp(0.0, bitmap_width as f64) as usize;
+                let x1 = (line.x1 * scale_x).ceil().clamp(0.0, bitmap_width as f64) as usize;
+                let y0 = (line.top * scale_y)
+                    .floor()
+                    .clamp(0.0, bitmap_height as f64) as usize;
+                let y1 = (line.bottom * scale_y)
+                    .ceil()
+                    .clamp(0.0, bitmap_height as f64) as usize;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let mut dark = 0usize;
+                let mut count = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let offset = (y * bitmap_width + x) * 4;
+                        if offset + 2 >= pixels.len() {
+                            continue;
                         }
+                        let luminance = (pixels[offset] as u32 * 21
+                            + pixels[offset + 1] as u32 * 72
+                            + pixels[offset + 2] as u32 * 7)
+                            / 100;
+                        dark += usize::from(luminance < 180);
+                        count += 1;
                     }
-                    if count > 0 {
-                        line.ink_density = Some(dark as f64 / count as f64);
-                    }
+                }
+                if count > 0 {
+                    line.ink_density = Some(dark as f64 / count as f64);
                 }
             }
             Ok(())
@@ -511,147 +548,132 @@ impl ExtractionBackend for PdfiumBackend {
         if first_page == 0 || last_page < first_page {
             return Err("page range must be ascending and 1-based".into());
         }
-        self.with_pdfium(|pdfium| {
-            let document = pdfium
-                .load_pdf_from_file(pdf, None)
-                .map_err(|error| format!("PDFium cannot open {}: {error}", pdf.display()))?;
-            let page_count = document.pages().len() as u32;
-            if first_page > page_count {
-                return Err(format!(
-                    "requested start page {first_page}, but the PDF has {page_count} pages"
-                ));
+        let mut result = Vec::new();
+        self.visit_pages(pdf, first_page..=last_page, |page_number, page| {
+            let (page_box, rotation, page_width, page_height) = page_box_and_rotation(page);
+            let page_start = result.len();
+            let page_text = page.text().map_err(|error| error.to_string())?;
+            let limit = self.max_lines.unwrap_or(usize::MAX);
+            let mut collector = PageText {
+                index: ObjectText::build(page, &page_text, limit.saturating_sub(page_start))
+                    .unwrap_or_default(),
+                text: &page_text,
+                page: page_number,
+                bounds: page_box,
+                rotation,
+                width: page_width,
+                height: page_height,
+                max_lines: limit,
+            };
+            let mut image_backed = false;
+            for object in page.objects().iter() {
+                if !image_backed
+                    && matches!(object, PdfPageObject::Image(_))
+                    && let Ok(bounds) = object.bounds()
+                {
+                    let (x0, top, x1, bottom) =
+                        pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
+                    let w = (x1.min(page_width) - x0.max(0.)).max(0.);
+                    let h = (bottom.min(page_height) - top.max(0.)).max(0.);
+                    image_backed = w * h >= page_width * page_height * 0.80;
+                }
+                collector.collect(&object, PdfMatrix::IDENTITY, 0, &mut result)?;
             }
-            let effective_last = last_page.min(page_count);
-            let mut result = Vec::new();
-            for page_number in first_page..=effective_last {
-                let page = document
-                    .pages()
-                    .get((page_number - 1) as PdfPageIndex)
-                    .map_err(|error| error.to_string())?;
-                let (page_box, rotation, page_width, page_height) = page_box_and_rotation(&page);
-                let page_start = result.len();
-                let page_text = page.text().map_err(|error| error.to_string())?;
-                let limit = self.max_lines.unwrap_or(usize::MAX);
-                let mut collector = PageText {
-                    index: ObjectText::build(&page, &page_text, limit.saturating_sub(page_start))
-                        .unwrap_or_default(),
-                    text: &page_text,
-                    page: page_number,
-                    bounds: page_box,
-                    rotation,
-                    width: page_width,
-                    height: page_height,
-                    max_lines: limit,
-                };
-                let mut image_backed = false;
-                for object in page.objects().iter() {
-                    if !image_backed
-                        && matches!(object, PdfPageObject::Image(_))
-                        && let Ok(bounds) = object.bounds()
-                    {
-                        let (x0, top, x1, bottom) =
-                            pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
-                        let w = (x1.min(page_width) - x0.max(0.)).max(0.);
-                        let h = (bottom.min(page_height) - top.max(0.)).max(0.);
-                        image_backed = w * h >= page_width * page_height * 0.80;
+            // Some OCR layers expose text only through the character API.
+            if result.len() == page_start {
+                let mut fragment: Option<Fragment> = None;
+                for character in page_text.chars().iter() {
+                    if result.len() > collector.max_lines {
+                        return Err(format!(
+                            "extraction exceeded the configured {}-line memory guard",
+                            collector.max_lines
+                        ));
                     }
-                    collector.collect(&object, PdfMatrix::IDENTITY, 0, &mut result)?;
+                    let Some(value) = character.unicode_char() else {
+                        continue;
+                    };
+                    if value.is_control() && !matches!(value, '\r' | '\n') {
+                        continue;
+                    }
+                    if matches!(value, '\r' | '\n') {
+                        finish_fragment(
+                            fragment.take(),
+                            &mut result,
+                            page_number,
+                            page_width,
+                            page_height,
+                        );
+                        continue;
+                    }
+                    if value.is_whitespace() {
+                        if let Some(current) = fragment.as_mut() {
+                            current.pending_space = true;
+                        }
+                        continue;
+                    }
+                    let bounds = character
+                        .tight_bounds()
+                        .or_else(|_| character.loose_bounds())
+                        .map_err(|error| error.to_string())?;
+                    let (x0, top, x1, bottom) =
+                        pdf_rect_to_visual(pdf_rect_array(bounds), page_box, rotation);
+                    let font = character.font_name();
+                    let size = character.scaled_font_size().value as f64;
+                    let starts_new = fragment.as_ref().is_some_and(|current| {
+                        (current.top - top).abs() > current.size.max(size) * 0.65
+                            || x0 + 2.0 < current.x1
+                            || current.font != font
+                            || (current.size - size).abs() > 0.25
+                    });
+                    if starts_new {
+                        finish_fragment(
+                            fragment.take(),
+                            &mut result,
+                            page_number,
+                            page_width,
+                            page_height,
+                        );
+                    }
+                    let current = fragment.get_or_insert_with(|| Fragment {
+                        text: String::new(),
+                        x0,
+                        x1,
+                        top,
+                        bottom,
+                        font: font.clone(),
+                        size,
+                        pending_space: false,
+                    });
+                    if current.pending_space && !current.text.is_empty() {
+                        current.text.push(' ');
+                    }
+                    current.pending_space = false;
+                    current.text.push(value);
+                    current.x1 = current.x1.max(x1);
+                    current.top = current.top.min(top);
+                    current.bottom = current.bottom.max(bottom);
                 }
-                // Some OCR layers expose text only through the character API.
-                if result.len() == page_start {
-                    let mut fragment: Option<Fragment> = None;
-                    for character in page_text.chars().iter() {
-                        if result.len() > collector.max_lines {
-                            return Err(format!(
-                                "extraction exceeded the configured {}-line memory guard",
-                                collector.max_lines
-                            ));
-                        }
-                        let Some(value) = character.unicode_char() else {
-                            continue;
-                        };
-                        if value.is_control() && !matches!(value, '\r' | '\n') {
-                            continue;
-                        }
-                        if matches!(value, '\r' | '\n') {
-                            finish_fragment(
-                                fragment.take(),
-                                &mut result,
-                                page_number,
-                                page_width,
-                                page_height,
-                            );
-                            continue;
-                        }
-                        if value.is_whitespace() {
-                            if let Some(current) = fragment.as_mut() {
-                                current.pending_space = true;
-                            }
-                            continue;
-                        }
-                        let bounds = character
-                            .tight_bounds()
-                            .or_else(|_| character.loose_bounds())
-                            .map_err(|error| error.to_string())?;
-                        let (x0, top, x1, bottom) =
-                            pdf_rect_to_visual(pdf_rect_array(bounds), page_box, rotation);
-                        let font = character.font_name();
-                        let size = character.scaled_font_size().value as f64;
-                        let starts_new = fragment.as_ref().is_some_and(|current| {
-                            (current.top - top).abs() > current.size.max(size) * 0.65
-                                || x0 + 2.0 < current.x1
-                                || current.font != font
-                                || (current.size - size).abs() > 0.25
-                        });
-                        if starts_new {
-                            finish_fragment(
-                                fragment.take(),
-                                &mut result,
-                                page_number,
-                                page_width,
-                                page_height,
-                            );
-                        }
-                        let current = fragment.get_or_insert_with(|| Fragment {
-                            text: String::new(),
-                            x0,
-                            x1,
-                            top,
-                            bottom,
-                            font: font.clone(),
-                            size,
-                            pending_space: false,
-                        });
-                        if current.pending_space && !current.text.is_empty() {
-                            current.text.push(' ');
-                        }
-                        current.pending_space = false;
-                        current.text.push(value);
-                        current.x1 = current.x1.max(x1);
-                        current.top = current.top.min(top);
-                        current.bottom = current.bottom.max(bottom);
-                    }
-                    finish_fragment(
-                        fragment.take(),
-                        &mut result,
-                        page_number,
-                        page_width,
-                        page_height,
-                    );
-                }
-                if image_backed {
-                    for line in &mut result[page_start..] {
-                        line.ocr_layer = true;
-                    }
+                finish_fragment(
+                    fragment.take(),
+                    &mut result,
+                    page_number,
+                    page_width,
+                    page_height,
+                );
+            }
+            if image_backed {
+                for line in &mut result[page_start..] {
+                    line.ocr_layer = true;
                 }
             }
-            if self.max_lines.is_some_and(|limit| result.len() > limit) {
-                return Err(format!(
-                    "extraction exceeded the configured {}-line memory guard",
-                    self.max_lines.unwrap_or(0)
-                ));
-            }
-            Ok(merge_fragments(result))
-        })
+            Ok(())
+        })?;
+        if self.max_lines.is_some_and(|limit| result.len() > limit) {
+            return Err(format!(
+                "extraction exceeded the configured {}-line memory guard",
+                self.max_lines.unwrap_or(0)
+            ));
+        }
+        Ok(merge_fragments(result))
     }
 }

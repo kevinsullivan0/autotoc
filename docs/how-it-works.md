@@ -13,6 +13,14 @@ accounts for rotation. Coordinates in the intermediate representation (IR)
 start at the upper left of the visible page. Page numbers are physical,
 one-based indices.
 
+Extraction, layout and ink measurements reuse the open file but release
+PDFium's document cache after each group of 64 pages. The line budget
+applies to the entire extraction. A preview can let the backend clip the
+range at the final page. Commands that export exact page ranges, labels
+or existing links use `src/navigation_metadata.rs` to keep the page tree
+and other dictionaries without retaining page contents, fonts or images.
+PDF writing and OCR planning always load the full document.
+
 Looking up each object independently can rescan the characters on a page
 many times. `src/pdfium_extract/object_text.rs` makes a page-local index
 keyed by unique object bounds. It falls back to the original PDFium lookup
@@ -30,7 +38,8 @@ pair of columns that need to be read separately below it. `reading-order`
 reports stable raw line IDs, a complete primary sequence and a row-major
 alternative for ambiguous layouts. `layout` uses PDFium to identify page
 images, vector figures, rules, sidebars and forms. Optional
-`--visual-evidence` measures ink inside text boxes.
+`--visual-evidence` measures ink inside text boxes. Its page
+render is limited to 4096 pixels on each axis.
 
 ## Heading evidence and hierarchy
 

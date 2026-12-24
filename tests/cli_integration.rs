@@ -753,6 +753,22 @@ fn over_range_pages_clamp_cleanly_in_pdfium_and_reject_invalid_start() {
 }
 
 #[test]
+fn open_ranges_match_bounded_previews_and_reject_overflow() {
+    let pdf = fixture("printed_toc.pdf");
+    let preview =
+        |pages: &str| run_autotoc(&["preview", pdf.to_str().unwrap(), "--pages", pages], None);
+    let bounded = preview("4-999");
+    let open = preview("4-");
+    assert!(open.status.success() && bounded.status.success());
+    assert!(!open.stdout.is_empty());
+    assert_eq!(open.stdout, bounded.stdout);
+    let bad = preview("4294967295");
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("but the PDF has"));
+}
+
+#[test]
 fn broken_pipe_exits_cleanly_without_panic() {
     let pdf = fixture("printed_toc.pdf");
     let mut child = Command::new(autotoc_bin())
@@ -787,6 +803,69 @@ fn broken_pipe_exits_cleanly_without_panic() {
         !stderr.contains("panicked"),
         "broken pipe must not panic, got stderr: {stderr}"
     );
+}
+
+#[test]
+fn long_extractions_keep_page_order_and_global_limits_across_batches() {
+    if PdfiumBackend::discover().is_none() {
+        return;
+    }
+    let dir = temp_dir("long-document");
+    let input = dir.join("long.pdf");
+    let mut pdf = PdfDocument::with_version("1.7");
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let pages = pdf.new_object_id();
+    let mut kids = Vec::new();
+    for n in 1..=131 {
+        let content = pdf.add_object(lopdf::Stream::new(
+            dictionary! {},
+            format!("BT /F 11 Tf 10 20 Td (Line {n}) Tj ET").into_bytes(),
+        ));
+        let page = pdf.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(),0.into(),128.into(),64.into()],
+            "Resources" => dictionary! {"Font" => dictionary! {"F" => font}}
+        });
+        kids.push(page.into());
+    }
+    pdf.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => 131
+        }
+        .into(),
+    );
+    let root = pdf.add_object(dictionary! {"Type"=>"Catalog", "Pages"=>pages});
+    pdf.trailer.set("Root", root);
+    pdf.save(&input).unwrap();
+
+    let args = [
+        "extract",
+        input.to_str().unwrap(),
+        "--backend",
+        "pdfium",
+        "--pages",
+        "2-",
+    ];
+    let result = run_autotoc(&[&args[..], &["--visual-evidence"]].concat(), None);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let lines: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(lines.len(), 130);
+    for (n, line) in (2..=131).zip(lines) {
+        assert_eq!(line["page"], n);
+        assert_eq!(line["text"], format!("Line {n}"));
+        assert!(line["ink_density"].as_f64().unwrap() > 0.0);
+    }
+    let failure = run_autotoc(&[&args[..], &["--max-lines", "129"]].concat(), None);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("memory guard"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
