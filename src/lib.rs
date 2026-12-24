@@ -1,9 +1,13 @@
+mod contents;
 pub mod extract;
+pub mod folios;
 pub mod infer;
 pub mod ir;
 pub mod layout;
 pub mod ocr;
 pub mod outline_writer;
+pub mod outlines;
+pub mod output;
 pub mod page_labels;
 pub mod pdfium_extract;
 pub mod policy;

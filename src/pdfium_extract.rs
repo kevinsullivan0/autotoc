@@ -1,7 +1,9 @@
+mod object_text;
 use crate::{
     extract::{ExtractionBackend, RawLine, merge_fragments},
     toc_links::{intersect_crop_and_media, pdf_rect_to_visual},
 };
+use object_text::ObjectText;
 use pdfium_render::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -103,6 +105,7 @@ fn finish_fragment(
             font: fragment.font,
             size: fragment.size,
             ink_density: None,
+            ocr_layer: false,
         });
     }
 }
@@ -138,18 +141,22 @@ impl PdfiumBackend {
             if sibling.is_file() {
                 return Some(sibling);
             }
-            // When invoked as `<repo>/target/{debug,release}/autotoc` (or from
-            // `target/<triple>/{debug,release}` / test binaries in `deps/`) outside
-            // the repo root, also probe ancestor `vendor/pdfium/lib`.
-            for ancestor in directory.ancestors().skip(1).take(4) {
-                let candidate = ancestor.join("vendor/pdfium/lib").join(&lib_name);
-                if candidate.is_file() {
-                    return Some(candidate);
+            // A development build can find the bootstrapped library from
+            // its Cargo target directory. Never load code from the current
+            // working directory of a user opening an unrelated document.
+            for target in directory.ancestors().take(5) {
+                if target.file_name().is_some_and(|s| s == "target")
+                    && let Some(root) = target.parent()
+                    && root.join("Cargo.toml").is_file()
+                {
+                    let candidate = root.join("vendor/pdfium/lib").join(&lib_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
-        let local = PathBuf::from("vendor/pdfium/lib").join(&lib_name);
-        local.is_file().then_some(local)
+        None
     }
 
     fn with_pdfium<R>(
@@ -427,6 +434,78 @@ impl PdfiumBackend {
     }
 }
 
+/// Text bound to a form is in the form's coordinate system. A page may have
+/// top-level running headers while the entire body lives inside nested forms.
+struct PageText<'a> {
+    index: ObjectText,
+    text: &'a PdfPageText<'a>,
+    page: u32,
+    bounds: [f64; 4],
+    rotation: i64,
+    width: f64,
+    height: f64,
+    max_lines: usize,
+}
+
+impl PageText<'_> {
+    fn collect(
+        &mut self,
+        object: &PdfPageObject<'_>,
+        parent: PdfMatrix,
+        depth: u8,
+        output: &mut Vec<RawLine>,
+    ) -> Result<(), String> {
+        if let PdfPageObject::XObjectForm(form) = object {
+            if depth >= 32 {
+                return Err(format!("form nesting limit exceeded on page {}", self.page));
+            }
+            let transform = form.matrix().map_err(|e| e.to_string())?.multiply(parent);
+            for child in form.iter() {
+                self.collect(&child, transform, depth + 1, output)?;
+            }
+        } else if let Some(text) = object.as_text_object() {
+            let bounds = text.bounds();
+            let content = bounds
+                .as_ref()
+                .ok()
+                .and_then(|b| self.index.take(*b))
+                .unwrap_or_else(|| self.text.for_object(text));
+            if content.trim().is_empty() {
+                return Ok(());
+            }
+            if output.len() >= self.max_lines {
+                return Err(format!(
+                    "extraction exceeded the configured {}-line memory guard",
+                    self.max_lines
+                ));
+            }
+            let mut bounds = bounds.map_err(|e| e.to_string())?;
+            let mut size = text.scaled_font_size().value;
+            if depth > 0 {
+                bounds = bounds.transform(parent);
+                size *= parent.c().hypot(parent.d());
+            }
+            let (x0, top, x1, bottom) =
+                pdf_rect_to_visual(quad_rect_array(bounds), self.bounds, self.rotation);
+            output.push(RawLine {
+                page: self.page,
+                text: content,
+                x0,
+                x1,
+                top,
+                bottom,
+                page_width: self.width,
+                page_height: self.height,
+                font: text.font().name(),
+                size: f64::from(size),
+                ink_density: None,
+                ocr_layer: false,
+            });
+        }
+        Ok(())
+    }
+}
+
 impl ExtractionBackend for PdfiumBackend {
     fn extract(&self, pdf: &Path, first_page: u32, last_page: u32) -> Result<Vec<RawLine>, String> {
         if first_page == 0 || last_page < first_page {
@@ -452,43 +531,42 @@ impl ExtractionBackend for PdfiumBackend {
                 let (page_box, rotation, page_width, page_height) = page_box_and_rotation(&page);
                 let page_start = result.len();
                 let page_text = page.text().map_err(|error| error.to_string())?;
+                let limit = self.max_lines.unwrap_or(usize::MAX);
+                let mut collector = PageText {
+                    index: ObjectText::build(&page, &page_text, limit.saturating_sub(page_start))
+                        .unwrap_or_default(),
+                    text: &page_text,
+                    page: page_number,
+                    bounds: page_box,
+                    rotation,
+                    width: page_width,
+                    height: page_height,
+                    max_lines: limit,
+                };
+                let mut image_backed = false;
                 for object in page.objects().iter() {
-                    let Some(text) = object.as_text_object() else {
-                        continue;
-                    };
-                    let content = page_text.for_object(text);
-                    if content.trim().is_empty() {
-                        continue;
+                    if !image_backed
+                        && matches!(object, PdfPageObject::Image(_))
+                        && let Ok(bounds) = object.bounds()
+                    {
+                        let (x0, top, x1, bottom) =
+                            pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
+                        let w = (x1.min(page_width) - x0.max(0.)).max(0.);
+                        let h = (bottom.min(page_height) - top.max(0.)).max(0.);
+                        image_backed = w * h >= page_width * page_height * 0.80;
                     }
-                    if self.max_lines.is_some_and(|limit| result.len() >= limit) {
-                        return Err(format!(
-                            "extraction exceeded the configured {}-line memory guard",
-                            self.max_lines.unwrap_or(0)
-                        ));
-                    }
-                    let bounds = text.bounds().map_err(|error| error.to_string())?;
-                    let (x0, top, x1, bottom) =
-                        pdf_rect_to_visual(quad_rect_array(bounds), page_box, rotation);
-                    let font = text.font().name();
-                    result.push(RawLine {
-                        page: page_number,
-                        text: content,
-                        x0,
-                        x1,
-                        top,
-                        bottom,
-                        page_width,
-                        page_height,
-                        font,
-                        size: text.scaled_font_size().value as f64,
-                        ink_density: None,
-                    });
+                    collector.collect(&object, PdfMatrix::IDENTITY, 0, &mut result)?;
                 }
-                // OCR text layers and text nested in unsupported form objects may be
-                // visible through PDFium's text-page API but absent from page.objects().
+                // Some OCR layers expose text only through the character API.
                 if result.len() == page_start {
                     let mut fragment: Option<Fragment> = None;
                     for character in page_text.chars().iter() {
+                        if result.len() > collector.max_lines {
+                            return Err(format!(
+                                "extraction exceeded the configured {}-line memory guard",
+                                collector.max_lines
+                            ));
+                        }
                         let Some(value) = character.unicode_char() else {
                             continue;
                         };
@@ -560,6 +638,11 @@ impl ExtractionBackend for PdfiumBackend {
                         page_width,
                         page_height,
                     );
+                }
+                if image_backed {
+                    for line in &mut result[page_start..] {
+                        line.ocr_layer = true;
+                    }
                 }
             }
             if self.max_lines.is_some_and(|limit| result.len() > limit) {

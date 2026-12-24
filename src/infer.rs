@@ -381,7 +381,12 @@ fn number_level(text: &str) -> Option<u8> {
     {
         return None;
     }
-    Some((cleaned.matches('.').count() + 1) as u8)
+    if cleaned.split('.').any(str::is_empty) {
+        return None;
+    }
+    u8::try_from(cleaned.split('.').count())
+        .ok()
+        .filter(|n| *n <= 32)
 }
 
 fn starts_with_plain_integer(text: &str) -> bool {
@@ -457,7 +462,12 @@ fn section_sign_heading(text: &str) -> Option<u8> {
     {
         return None;
     }
-    Some((cleaned.matches('.').count() + 1) as u8)
+    if cleaned.split('.').any(str::is_empty) {
+        return None;
+    }
+    u8::try_from(cleaned.split('.').count())
+        .ok()
+        .filter(|n| *n <= 32)
 }
 
 fn section_sign_marker(text: &str) -> Option<String> {
@@ -530,7 +540,8 @@ fn book_level(text: &str, has_parts: bool, has_chapters: bool) -> Option<u8> {
         return Some(if has_parts { 2 } else { 1 });
     }
     if let Some(depth) = section_sign_heading(text) {
-        return Some(depth + u8::from(has_parts) + u8::from(has_chapters));
+        // A decimal §3.2 already includes its chapter number.
+        return Some(depth.max(if has_chapters { 2 } else { 1 }) + u8::from(has_parts));
     }
     let token = text.split_whitespace().next()?.trim_end_matches('.');
     let mut components = token.split('.');
@@ -547,7 +558,8 @@ fn book_level(text: &str, has_parts: bool, has_chapters: bool) -> Option<u8> {
         })
         && token.contains('.')
     {
-        return Some(token.matches('.').count() as u8 + if has_parts { 2 } else { 1 });
+        let depth = u8::try_from(token.matches('.').count()).ok()?;
+        return depth.checked_add(if has_parts { 2 } else { 1 });
     }
     let numeric = number_level(text)?;
     Some(if has_parts && has_chapters && numeric >= 2 {
@@ -584,66 +596,93 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-fn furniture_signature(line: &RawLine) -> String {
-    let text: String = line
-        .text
-        .to_lowercase()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_digit() {
-                '#'
-            } else if character.is_alphanumeric() {
-                character
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let x_bucket = (line.x0 / line.page_width.max(1.0) * 10.0).round() as i32;
-    let y_bucket = (line.top / line.page_height.max(1.0) * 20.0).round() as i32;
-    format!("{x_bucket}:{y_bucket}:{compact}")
-}
-
-fn furniture_signatures(lines: &[&RawLine]) -> HashSet<String> {
-    // Three exact recurrences at a stable page-edge position are stronger
-    // furniture evidence than a document-wide percentage. The latter misses
-    // alternating book headers when front matter is included in a short range.
-    let threshold = 3;
-    let mut occurrences: HashMap<String, HashSet<u32>> = HashMap::new();
-    for line in lines {
-        occurrences
-            .entry(furniture_signature(line))
-            .or_default()
-            .insert(line.page);
+/// Classify once per visual line. Most lines are far from the margin or
+/// the center of the sheet, and don't need an allocated text signature.
+fn furniture_mask(lines: &[&RawLine], body_size: f64) -> Vec<bool> {
+    let mut groups: HashMap<_, Vec<usize>> = HashMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        let width = line.page_width.max(1.);
+        let height = line.page_height.max(1.);
+        let y = (line.top / height * 20.).round() as i32;
+        let signature = if y <= 3 || y >= 18 {
+            let x = (line.x0 / width * 10.).round() as i32;
+            // Mask changing folios, but preserve numbers in prominent
+            // titles such as "Part 1", "Part 2", "Part 3".
+            let mask = line.size < body_size * 1.1 || !line.text.chars().any(char::is_alphabetic);
+            let text: String = line
+                .text
+                .to_lowercase()
+                .chars()
+                .map(|c| {
+                    if mask && c.is_ascii_digit() {
+                        '#'
+                    } else if c.is_alphanumeric() {
+                        c
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            format!(
+                "edge:{x}:{y}:{}",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        } else if (line.x0 + line.x1 - width).abs() <= width * 0.12
+            && (line.top + line.bottom - height).abs() <= height * 0.22
+            && line.size >= body_size * 1.2
+        {
+            // Proof stamps repeat *verbatim* across pages. Never coalesce
+            // changing numbers or nearby headings in the interior.
+            format!(
+                "center:{:.0}:{:.0}:{:.0}:{}",
+                line.x0,
+                line.top,
+                line.size,
+                line.text.trim()
+            )
+        } else {
+            continue;
+        };
+        groups.entry(signature).or_default().push(index);
     }
-    occurrences
-        .into_iter()
-        .filter_map(|(signature, seen)| {
-            let y_bucket = signature
-                .split(':')
-                .nth(1)
-                .and_then(|value| value.parse::<i32>().ok())
-                .unwrap_or(10);
-            let at_edge = y_bucket <= 3 || y_bucket >= 18;
-            (at_edge && seen.len() >= threshold).then_some(signature)
-        })
-        .collect()
+    let mut mask = vec![false; lines.len()];
+    for indices in groups.values() {
+        if indices.len() >= 3
+            && indices
+                .chunk_by(|&a, &b| lines[a].page == lines[b].page)
+                .nth(2)
+                .is_some()
+        {
+            for &index in indices {
+                mask[index] = true;
+            }
+        }
+    }
+    mask
 }
 
 fn structural_block_label(text: &str) -> bool {
-    let words: Vec<_> = text.split_whitespace().take(2).collect();
-    let first = words
-        .first()
-        .copied()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let repaired = if first.len() == 1 && words.len() == 2 {
-        format!("{first}{}", words[1].to_ascii_lowercase())
-    } else {
-        first
-    };
+    // Inline theorem environments often put the counter *before* the label.
+    let text = text.trim();
+    let text = text
+        .split_once(char::is_whitespace)
+        .filter(|(marker, _)| {
+            let marker = marker.trim_matches(['(', ')', '[', ']', '.']);
+            !marker.is_empty() && marker.split('.').all(|part| part.parse::<u32>().is_ok())
+        })
+        .map_or(text, |(_, rest)| rest.trim_start());
+    let mut words = text.split_whitespace();
+    let mut repaired = words.next().unwrap_or_default().to_ascii_lowercase();
+    if repaired.len() == 1
+        && let Some(next) = words.next()
+    {
+        repaired.push_str(&next.to_ascii_lowercase());
+    }
+    let second = words.next();
     [
+        "exercise",
+        "solution",
+        "problem",
         "example",
         "theorem",
         "definition",
@@ -656,7 +695,47 @@ fn structural_block_label(text: &str) -> bool {
         "fig",
     ]
     .iter()
-    .any(|label| repaired.trim_end_matches(['.', ':']).starts_with(label))
+    .any(|label| {
+        match repaired.strip_prefix(label) {
+            None => false,
+            // Keep substantive headings such as "1.2 Problem Statement".
+            Some("") => second.is_none_or(|s| {
+                s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '(' | ':' | '['))
+            }),
+            Some(rest) => !rest.starts_with(char::is_alphabetic),
+        }
+    })
+}
+
+fn is_running_entry(text: &str, relative: f64, width: f64) -> bool {
+    let trimmed = text.trim();
+    // Small bold lead-ins and credit rows, including labels split from their values.
+    if relative < 0.98 && (trimmed.ends_with(':') || trimmed.contains(": ")) {
+        return true;
+    }
+    if relative < 0.90 && trimmed.contains('§') {
+        return true;
+    }
+    let Some((token, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let token = token.trim_matches(['§', '.']);
+    let rest = rest.trim_start();
+    let numeric = !token.is_empty() && token.split('.').all(|p| p.parse::<u32>().is_ok());
+    if !numeric || relative >= 1.15 {
+        return false;
+    }
+    (width > 0.64 && trimmed.split_whitespace().count() >= 9)
+        || rest.ends_with(['.', ';', ','])
+        || [
+            "Show that ",
+            "Prove that ",
+            "Suppose that ",
+            "Let ",
+            "In fact,",
+        ]
+        .iter()
+        .any(|s| rest.starts_with(s))
 }
 
 fn front_matter_heading(text: &str) -> bool {
@@ -674,6 +753,49 @@ fn front_matter_heading(text: &str) -> bool {
         || lower.starts_with("acknowledgements ")
 }
 
+// A conversion can split an equation and the sentence that follows it
+// across separate objects. A fragment such as "1. The ..." following "="
+// is the result of the equation, even if it uses an italic body font.
+fn attached_to_equation(line: &RawLine, page: &[&RawLine]) -> bool {
+    let em = line.size;
+    page.iter().any(|other| {
+        let gap = line.x0 - other.x1;
+        (-0.25 * em..=1.3 * em).contains(&gap)
+            && (other.top - line.top).abs() <= 0.3 * em
+            && other.text.trim_end().ends_with(['=', '≈', '≠', '≤', '≥'])
+    })
+}
+
+fn beside_margin_folio(line: &RawLine, page: &[&RawLine]) -> bool {
+    (line.top < line.page_height * 0.10 || line.bottom > line.page_height * 0.90)
+        && page.iter().any(|other| {
+            (other.top - line.top).abs() <= 0.35 * line.size
+                && (line.x0 - other.x1).max(other.x0 - line.x1) >= line.size * 2.
+                && other.text.trim().parse::<u32>().is_ok()
+        })
+}
+
+fn tidy_section_prefix(text: &str) -> Option<String> {
+    let marker = section_sign_marker(text)?;
+    if !marker.contains('.') {
+        return None;
+    }
+    let rest = text.strip_prefix('§')?;
+    let title =
+        rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace());
+    let prefix = rest[..rest.len() - title.len()].trim();
+    if !prefix.contains(char::is_whitespace) {
+        return None;
+    }
+    let space = if rest.starts_with(char::is_whitespace) {
+        " "
+    } else {
+        ""
+    };
+    let dot = if prefix.ends_with('.') { "." } else { "" };
+    Some(format!("§{space}{marker}{dot} {title}"))
+}
+
 fn line_gap(index: usize, page_start: usize, lines: &[&RawLine]) -> f64 {
     let line = &lines[index];
     lines[page_start..index]
@@ -685,7 +807,17 @@ fn line_gap(index: usize, page_start: usize, lines: &[&RawLine]) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn make_candidate(
+pub(crate) fn confidence_tier(confidence: f64) -> &'static str {
+    if confidence >= 0.85 {
+        "high"
+    } else if confidence >= 0.65 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+pub(crate) fn make_candidate(
     line: &RawLine,
     level: Option<u8>,
     score: f64,
@@ -706,35 +838,383 @@ fn make_candidate(
     ] {
         extra.insert(name.into(), Value::from(value));
     }
+    let confidence = (0.58 + (score - 4.5).max(0.0) * 0.075).clamp(0.35, 0.98);
     Candidate {
         line_id: format!("p{}-l{}", line.page, index + 1),
-        text: line.text.clone(),
+        text: line.text.split_whitespace().collect::<Vec<_>>().join(" "),
         page: line.page,
         level,
         role: role.into(),
         reasons,
         source_word_ids: vec![],
-        source_line_ids: vec![],
-        confidence: (0.58 + (score - 4.5).max(0.0) * 0.075).clamp(0.35, 0.98),
-        confidence_tier: if score >= 7.5 {
-            "high"
-        } else if score >= 5.0 {
-            "medium"
-        } else {
-            "low"
-        }
-        .into(),
+        source_line_ids: vec![format!("p{}-l{}", line.page, index + 1)],
+        confidence,
+        confidence_tier: confidence_tier(confidence).into(),
         extra,
     }
 }
 
+/// Preserve all contributing line identifiers and the union of their boxes.
+pub(crate) fn include_line(item: &mut Candidate, line: &RawLine, index: usize) {
+    let id = format!("p{}-l{}", line.page, index + 1);
+    if !item.source_line_ids.contains(&id) {
+        item.source_line_ids.push(id);
+    }
+    for (name, value) in [
+        ("x0", line.x0),
+        ("x1", line.x1),
+        ("top", line.top),
+        ("bottom", line.bottom),
+    ] {
+        let old = item.extra[name].as_f64().unwrap_or(value);
+        let joined = if name == "x0" || name == "top" {
+            old.min(value)
+        } else {
+            old.max(value)
+        };
+        item.extra.insert(name.into(), Value::from(joined));
+    }
+}
+
+fn assign_display_levels(items: &mut [Candidate], lines: &[&RawLine]) {
+    let size = |item: &Candidate| lines[item.extra["raw_index"].as_f64().unwrap() as usize].size;
+    let sections: Vec<_> = items
+        .iter()
+        .filter(|c| c.role == "heading" && section_sign_heading(&c.text).is_some())
+        .collect();
+    let book = sections.len() >= 2
+        || items
+            .iter()
+            .any(|c| starts_with_book_unit(&c.text, "chapter", false));
+    let section_size = median(sections.iter().map(|c| size(c)).collect());
+    let first_section = sections.first().map_or(u32::MAX, |c| c.page);
+    let section_count = sections.len();
+    let mut section_depth = sections.first().and_then(|c| c.level).unwrap_or(1);
+    let is_chapter = |c: &Candidate| {
+        c.role == "heading"
+            && (starts_with_book_unit(&c.text, "chapter", false)
+                || c.reasons
+                    .iter()
+                    .any(|reason| reason == "standalone chapter number"))
+    };
+    let numbered_chapters =
+        section_count == 0 && items.iter().filter(|c| is_chapter(c)).nth(1).is_some();
+    let mut tiers = Vec::new();
+    for c in items.iter_mut() {
+        if c.role != "heading" {
+            continue;
+        }
+        if section_sign_heading(&c.text).is_some() {
+            section_depth = c.level.unwrap_or(1);
+        } else if c.level.is_none() {
+            // Smaller unnumbered topics inside numbered textbook sections
+            // belong under that section in detailed navigation.
+            if book
+                && size(c) < section_size * 0.93
+                && (c.page >= first_section || section_count >= 3)
+                && !front_matter_heading(&c.text)
+                && !matches!(
+                    c.text.to_ascii_lowercase().as_str(),
+                    "references" | "bibliography" | "index"
+                )
+            {
+                c.level = Some(section_depth.saturating_add(1));
+                c.role = "detail".into();
+                c.reasons
+                    .push("smaller display within numbered sections".into());
+            } else {
+                tiers.push(size(c));
+            }
+        }
+    }
+    // Equivalent sizes in different fonts are peers. Ignore one-off styles
+    // and insignificant fluctuations from OCR before ranking recurring sizes.
+    tiers.sort_by(|a, b| b.total_cmp(a));
+    let mut recurring = Vec::new();
+    let mut start = 0;
+    while start < tiers.len() {
+        let mut end = start + 1;
+        while end < tiers.len() && tiers[end] >= tiers[start] * 0.95 {
+            end += 1;
+        }
+        if end - start >= 2 {
+            recurring.push(tiers[start]);
+        }
+        start = end;
+    }
+    let mut chapter = None;
+    for item in items.iter_mut() {
+        if item.level.is_some() {
+            if numbered_chapters && is_chapter(item) {
+                chapter = Some((size(item), item.level.unwrap_or(1)));
+            } else if item.role == "heading" && item.level == Some(1) {
+                chapter = None;
+            }
+            continue;
+        }
+        // Numbered chapter openers aren't themselves in the unnumbered
+        // style tiers. Anchor smaller, recurring displays to the chapter.
+        let mut level = if item.role == "heading" && (2..=6).contains(&recurring.len()) {
+            1 + recurring
+                .iter()
+                .position(|s| size(item) >= s * 0.95)
+                .unwrap_or(recurring.len() - 1) as u8
+        } else {
+            1
+        };
+        if let Some((chapter_size, depth)) = chapter
+            && item.role == "heading"
+            && !front_matter_heading(&item.text)
+            && !matches!(
+                item.text.to_ascii_lowercase().as_str(),
+                "references" | "bibliography" | "index"
+            )
+            && size(item) < chapter_size * 0.95
+            && let Some(rank) = recurring
+                .iter()
+                .filter(|&&s| s < chapter_size * 0.95)
+                .position(|s| (size(item) - s).abs() <= s * 0.05)
+        {
+            level = depth.saturating_add(1 + rank.min(5) as u8);
+            item.reasons
+                .push("smaller recurring display within a chapter".into());
+        }
+        item.level = Some(level);
+        if level > 1 {
+            item.reasons.push("recurring display size hierarchy".into());
+        }
+    }
+}
+
+/// A wrapped continuation can be short or lowercase, so it need not have
+/// passed independent heading detection. Require the same non-body style,
+/// an adjacent baseline and evidence that the previous line ran out of room.
+fn join_numbered_continuations(
+    items: &mut Vec<Candidate>,
+    lines: &[&RawLine],
+    styles: &[String],
+    body_style: &str,
+) {
+    let mut consumed = HashSet::new();
+    for item in items.iter_mut() {
+        let i = item.extra["raw_index"].as_f64().unwrap() as usize;
+        if item.role != "heading"
+            || item.source_line_ids.len() != 1
+            || styles[i] == body_style
+            || (number_level(&item.text).is_none() && section_sign_heading(&item.text).is_none())
+        {
+            continue;
+        }
+        let first = lines[i];
+        for j in i + 1..(i + 3).min(lines.len()) {
+            let prev = lines[j - 1];
+            let next = lines[j];
+            let gap = next.top - prev.bottom;
+            let text = next.text.trim();
+            let near_edge = prev.x1 >= prev.page_width * 0.78
+                || (prev.x0 < prev.page_width * 0.25
+                    && (0.44..=0.50).contains(&(prev.x1 / prev.page_width)));
+            if prev.text.chars().count() < 24
+                || !(near_edge || prev.text.trim_end().ends_with(','))
+                || prev.text.trim_end().ends_with(['.', ':', '?', '!', ';'])
+                || next.page != first.page
+                || styles[j] != styles[i]
+                || gap < -first.size * 0.2
+                || gap > first.size * 0.7
+                || (next.x0 - first.x0).abs() > first.size * 2.0
+                || text.is_empty()
+                || text.chars().count() > 100
+                || number_level(text).is_some()
+                || section_sign_heading(text).is_some()
+                || marker_kind(text).is_some()
+                || !text.chars().any(char::is_alphabetic)
+                || text.ends_with(['.', ';'])
+            {
+                break;
+            }
+            if !item.text.ends_with('-') {
+                item.text.push(' ');
+            }
+            item.text.push_str(text);
+            include_line(item, next, j);
+            item.reasons.push("wrapped numbered heading".into());
+            consumed.insert(j);
+        }
+    }
+    items.retain(|item| !consumed.contains(&(item.extra["raw_index"].as_f64().unwrap() as usize)));
+}
+
+/// A cover and a title page can repeat the same centered title block
+/// above different imprints. Keep one composed title, including smaller
+/// connecting words. Both sparse pages must agree on the whole block.
+fn repeated_cover(items: &mut Vec<Candidate>, lines: &[&RawLine], body_size: f64) {
+    if lines[0].page != 1 {
+        return;
+    }
+    let end = lines.partition_point(|line| line.page <= 2);
+    let middle = lines[..end].partition_point(|line| line.page == 1);
+    if middle > 30 || end - middle > 30 || end == middle {
+        return;
+    }
+    let title = |page: &[&RawLine]| {
+        let mut positions = Vec::new();
+        for (index, line) in page.iter().enumerate() {
+            if line.top >= line.page_height * 0.40 {
+                break;
+            }
+            let centered = (line.x0 + line.x1 - line.page_width).abs() <= line.page_width * 0.10;
+            if centered
+                && line.size >= body_size * 1.15
+                && line.text.chars().any(char::is_alphabetic)
+                && !standalone_book_label(&line.text)
+                && number_level(&line.text).is_none()
+                && (positions.is_empty() || line.top - page[index - 1].bottom <= line.size * 1.6)
+            {
+                positions.push(index);
+            } else if !positions.is_empty() {
+                break;
+            }
+        }
+        positions
+    };
+    let first = title(&lines[..middle]);
+    let second = title(&lines[middle..end]);
+    if !(2..=6).contains(&first.len())
+        || first.len() != second.len()
+        || first
+            .iter()
+            .zip(&second)
+            .any(|(&a, &b)| lines[a].text.trim() != lines[middle + b].text.trim())
+        || !first.iter().any(|&i| lines[i].size >= body_size * 1.35)
+    {
+        return;
+    }
+    let indices = first
+        .iter()
+        .copied()
+        .chain(second.iter().map(|i| middle + i))
+        .collect::<HashSet<_>>();
+    let Some(anchor) = items
+        .iter()
+        .position(|item| item.extra["raw_index"].as_f64() == Some(first[0] as f64))
+    else {
+        return;
+    };
+    let cover = &mut items[anchor];
+    cover.role = "document_title".into();
+    cover.level = Some(1);
+    cover.text = first
+        .iter()
+        .map(|&i| lines[i].text.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    cover.reasons.push("matching cover and title page".into());
+    for &index in &first {
+        include_line(cover, lines[index], index);
+    }
+    let on_both: HashSet<_> = items
+        .iter()
+        .filter(|a| a.page == 1)
+        .filter(|a| items.iter().any(|b| b.page == 2 && a.text == b.text))
+        .map(|a| a.text.clone())
+        .collect();
+    items.retain_mut(|item| {
+        if item.page > 2 {
+            return true;
+        }
+        let index = item.extra["raw_index"].as_f64().unwrap() as usize;
+        if indices.contains(&index) {
+            return index == first[0];
+        }
+        if item.role == "heading" && on_both.contains(&item.text) {
+            item.role = "detail".into();
+            item.reasons
+                .push("repeated imprint on cover and title page".into());
+        }
+        true
+    });
+}
+
+fn join_display_titles(
+    candidates: Vec<Candidate>,
+    lines: &[&RawLine],
+    body_size: f64,
+) -> Vec<Candidate> {
+    let mut result: Vec<Candidate> = Vec::new();
+    for mut item in candidates {
+        let i = item.extra["raw_index"].as_f64().unwrap_or_default() as usize;
+        let line = lines[i];
+        if line.size >= body_size * 1.6 && item.role != "contents" && i > 0 {
+            let prev = lines[i - 1];
+            let gap = line.top - prev.bottom;
+            let aligned = (prev.x0 - line.x0).abs() < line.size
+                || (prev.x0 + prev.x1 - line.x0 - line.x1).abs() < line.size * 1.5;
+            if prev.page == line.page
+                && aligned
+                && gap >= -line.size * 0.2
+                && gap <= line.size * 0.85
+            {
+                if prev.text.trim().parse::<u16>().is_ok_and(|n| n > 0)
+                    && prev.size >= line.size * 0.95
+                    && line.top < line.page_height * 0.35
+                    && number_level(&item.text).is_none()
+                {
+                    item.text = format!("{} {}", prev.text.trim(), item.text);
+                    item.level = Some(1);
+                    item.role = "heading".into();
+                    include_line(&mut item, prev, i - 1);
+                    item.source_line_ids.rotate_right(1);
+                    item.reasons.retain(|r| r != "unnumbered display");
+                    item.reasons.push("standalone chapter number".into());
+                } else if let Some(last) = result.last_mut()
+                    && last.page == item.page
+                    && last.role == "heading"
+                    && last.source_line_ids.last() == Some(&format!("p{}-l{}", item.page, i))
+                    && style(line) == style(prev)
+                    && number_level(&item.text).is_none()
+                    && !starts_with_book_unit(&item.text, "chapter", false)
+                    && !prev.text.trim_end().ends_with(['.', '?', '!'])
+                {
+                    last.text.push(' ');
+                    last.text.push_str(&item.text);
+                    include_line(last, line, i);
+                    last.reasons.push("wrapped display title".into());
+                    continue;
+                }
+            }
+        }
+        result.push(item);
+    }
+    result
+}
+
 pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
+    detect(raw_lines, false)
+}
+
+/// Include the full line metadata required by the interchange schema.
+pub fn headings_for_ir(raw_lines: &[RawLine]) -> Vec<Candidate> {
+    detect(raw_lines, true)
+}
+
+fn detect(raw_lines: &[RawLine], include_metadata: bool) -> Vec<Candidate> {
     if raw_lines.is_empty() {
         return Vec::new();
     }
     let ordered = layout::reading_order(raw_lines);
-    let reading_order_ambiguous = ordered.ambiguous;
-    let lines = ordered.lines;
+    let ambiguous_pages = ordered.ambiguous_pages;
+    // Spreads often contain the neighbouring page's invisible duplicate.
+    let mut lines = ordered.lines;
+    lines.retain(|line| {
+        line.x1 > 0.0
+            && line.x0 < line.page_width
+            && line.bottom > 0.0
+            && line.top < line.page_height
+            && line.size.is_finite()
+    });
+    if lines.is_empty() {
+        return Vec::new();
+    }
     let lines = lines.as_slice();
     let mut page_bounds: HashMap<u32, (usize, usize)> = HashMap::new();
     for (index, line) in lines.iter().enumerate() {
@@ -744,7 +1224,6 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
             .or_insert((index, index + 1));
     }
     let line_styles: Vec<String> = lines.iter().map(|line| style(line)).collect();
-    let furniture = furniture_signatures(lines);
     let mut style_chars: HashMap<String, usize> = HashMap::new();
     let mut style_lines: HashMap<String, usize> = HashMap::new();
     let mut style_pages: HashMap<String, HashSet<u32>> = HashMap::new();
@@ -759,7 +1238,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
     }
     let body_style = style_chars
         .iter()
-        .max_by_key(|(_, count)| *count)
+        .max_by(|(ka, a), (kb, b)| a.cmp(b).then_with(|| kb.cmp(ka)))
         .map(|(key, _)| key.clone())
         .unwrap();
     let toc_regions = toc_links::detect_toc_regions(raw_lines);
@@ -791,18 +1270,22 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
             .filter(|line| number_level(&line.text) == Some(2))
             .count()
             >= 2;
-    let is_book_part_line = |line: &RawLine| {
-        !in_toc_region(line)
-            && !furniture.contains(&furniture_signature(line))
-            && starts_with_book_unit(&line.text, "part", false)
-            && line.text.chars().count() <= 100
+    let furniture = furniture_mask(lines, body_size);
+    let body_lines = || {
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(index, line)| !furniture[*index] && !in_toc_region(line))
+            .map(|(_, line)| line)
     };
-    let part_lines_count = lines.iter().filter(|line| is_book_part_line(line)).count();
-    let has_parts = part_lines_count >= 2
-        || lines.iter().any(|line| {
-            if !is_book_part_line(line) {
-                return false;
-            }
+    let part_lines = || {
+        body_lines().filter(|line| {
+            starts_with_book_unit(&line.text, "part", false) && line.text.chars().count() <= 100
+        })
+    };
+    let has_parts = part_lines().nth(1).is_some()
+        || part_lines().any(|line| {
             let letters = line.text.chars().filter(|c| c.is_alphabetic()).count();
             let upper = line
                 .text
@@ -815,21 +1298,10 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 || font_name(&line.font) != body_font
                 || (letters >= 5 && upper as f64 / letters.max(1) as f64 >= 0.80)
         });
-    let has_chapters = lines
-        .iter()
-        .filter(|line| {
-            !in_toc_region(line)
-                && !furniture.contains(&furniture_signature(line))
-                && starts_with_book_unit(&line.text, "chapter", false)
-        })
-        .count()
-        >= 2
-        || lines.iter().any(|line| {
-            !in_toc_region(line)
-                && !furniture.contains(&furniture_signature(line))
-                && standalone_book_label(&line.text)
-                && starts_with_book_unit(&line.text, "chapter", false)
-        });
+    let chapter_lines =
+        || body_lines().filter(|line| starts_with_book_unit(&line.text, "chapter", false));
+    let has_chapters = chapter_lines().nth(1).is_some()
+        || chapter_lines().any(|line| standalone_book_label(&line.text));
     let section_sign_grammar = lines
         .iter()
         .filter(|line| !in_toc_region(line) && section_sign_heading(&line.text).is_some())
@@ -867,12 +1339,8 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         .filter(|line| number_level(&line.text).unwrap_or(0) >= 2)
         .count()
         >= 3;
-    let has_decimal_headings = lines
-        .iter()
+    let has_decimal_headings = body_lines()
         .filter(|line| {
-            if in_toc_region(line) || furniture.contains(&furniture_signature(line)) {
-                return false;
-            }
             let math_ratio = line
                 .text
                 .chars()
@@ -895,10 +1363,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
             .filter_map(|(_, line)| line.ink_density)
             .collect(),
     );
-    let marker_candidate = |line: &&RawLine| {
-        if in_toc_region(line) || furniture.contains(&furniture_signature(line)) {
-            return false;
-        }
+    let marker_candidate = |line: &RawLine| {
         let math_ratio = line
             .text
             .chars()
@@ -915,12 +1380,10 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 >= 5
             && (emphasized(&line.font) || line.size >= body_size * 1.05)
     };
-    let roman_count = lines
-        .iter()
+    let roman_count = body_lines()
         .filter(|line| marker_kind(&line.text) == Some("roman") && marker_candidate(line))
         .count();
-    let alpha_count = lines
-        .iter()
+    let alpha_count = body_lines()
         .filter(|line| marker_kind(&line.text) == Some("alpha") && marker_candidate(line))
         .count();
     let marker_grammar = !has_chapters
@@ -974,11 +1437,8 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         .collect();
     let recurring_cutoff = median(std::mem::take(&mut positive_counts)).max(2.0);
     let mut output = Vec::new();
-    for (index, line) in lines.iter().enumerate().filter(|(_, line)| {
-        matches!(
-            line.text.trim().to_ascii_lowercase().as_str(),
-            "contents" | "table of contents"
-        )
+    if let Some((index, line)) = lines.iter().enumerate().find(|(_, line)| {
+        toc_links::is_explicit_toc_title(&line.text) && toc_regions.contains_key(&line.page)
     }) {
         output.push(make_candidate(
             line,
@@ -993,11 +1453,11 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         let trimmed = line.text.trim();
         if trimmed.chars().all(|character| {
             character.is_ascii_digit() || matches!(character, '-' | '–' | '—' | ' ')
-        }) || furniture.contains(&furniture_signature(line))
+        }) || furniture[index]
         {
             continue;
         }
-        if in_toc_region(line) {
+        if in_toc_region(line) || toc_links::is_explicit_toc_title(trimmed) {
             continue;
         }
         let key = &line_styles[index];
@@ -1040,6 +1500,22 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         {
             continue;
         }
+        if relative < 1.12
+            && explicit_level.is_some()
+            && trimmed.starts_with(|c: char| c.is_ascii_digit())
+            && attached_to_equation(line, &lines[page_start..page_end])
+        {
+            continue;
+        }
+        // OCR can read a running section number differently from the full
+        // display below it. A same-row folio is independent margin evidence.
+        if line.ocr_layer
+            && relative <= 1.04
+            && trimmed.starts_with('§')
+            && beside_margin_folio(line, &lines[page_start..page_end])
+        {
+            continue;
+        }
         let following_body = ((index + 1)..page_end)
             .find(|&other_idx| {
                 let other = lines[other_idx];
@@ -1063,7 +1539,37 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 || emphasized(&line.font)
                 || font_name(&line.font) != body_font
         });
-        if !display_styles.contains(key) && !explicit_supported && !local_change {
+        let appendix = starts_with_book_unit(trimmed, "appendix", true);
+        let cover_display = line.page == 1
+            && line.top < line.page_height * 0.22
+            && explicit_level.is_none()
+            && (relative >= 1.5
+                || (relative >= 1.15
+                    && emphasized(&line.font)
+                    && line.top < line.page_height * 0.14
+                    && letter_count >= 20
+                    && (line.x0 + line.x1 - line.page_width).abs() < line.page_width * 0.1))
+            && style_pages[key].len() == 1
+            && alpha_ratio >= 0.5;
+        let scan_display = line.ocr_layer
+            && key == &body_style
+            && index == page_start
+            && (0.09..0.35).contains(&(line.top / line.page_height))
+            && (line.x0 + line.x1 - line.page_width).abs() <= line.page_width * 0.20
+            && (10..=90).contains(&letter_count)
+            && trimmed.split_whitespace().count() >= 2
+            && line.text.chars().filter(|c| c.is_uppercase()).count() * 10 >= letter_count * 9
+            && !trimmed.ends_with(['.', ',', ':', ';'])
+            && lines.get(index + 1).is_some_and(|next| {
+                next.page == line.page
+                    && next.top - line.bottom >= (line.size * 1.25).max(typical_gap * 1.8)
+            });
+        if !display_styles.contains(key)
+            && !explicit_supported
+            && !local_change
+            && !cover_display
+            && !scan_display
+        {
             continue;
         }
         if letter_count < 4 || alpha_ratio < 0.40 {
@@ -1075,7 +1581,32 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         {
             continue;
         }
-        if math_ratio > 0.03 {
+        let width_ratio = (line.x1 - line.x0) / line.page_width.max(1.0);
+        // Separation and emphasis do not turn a numbered, body-size
+        // sentence into a heading. Keep the exception for short labels
+        // and larger displays, including titles ending in punctuation.
+        let spaced_numbered_heading = explicit_level.is_some()
+            && emphasized(&line.font)
+            && relative >= 0.98
+            && (relative >= 1.12
+                || !trimmed.ends_with(['.', ';'])
+                || trimmed.split_whitespace().count() <= 8)
+            && gap >= typical_gap * 1.6;
+        if !(legal_grammar || rule_grammar || appendix || spaced_numbered_heading)
+            && is_running_entry(trimmed, relative, width_ratio)
+        {
+            continue;
+        }
+        let math_title = explicit_level.is_some()
+            && relative >= 1.12
+            && trimmed
+                .split_whitespace()
+                .filter(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+                .count()
+                >= 2;
+        if (math_ratio > 0.03 && !math_title)
+            || (trimmed.contains('=') && !math_title && !emphasized(&line.font))
+        {
             continue;
         }
         if (explicit_level.is_none()
@@ -1084,8 +1615,8 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         {
             continue;
         }
-        let width_ratio = (line.x1 - line.x0) / line.page_width.max(1.0);
         if explicit_level.is_none()
+            && !cover_display
             && line.text.split_whitespace().count() > 10
             && width_ratio > 0.70
         {
@@ -1098,8 +1629,16 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         {
             continue;
         }
-        let mut score = 0.0;
+        let mut score: f64 = 0.0;
         let mut reasons = Vec::new();
+        if scan_display {
+            score += 2.2;
+            reasons.push("isolated centered opening on a scanned page".into());
+        }
+        if cover_display {
+            score += 1.6;
+            reasons.push("prominent first-page display".into());
+        }
         if relative >= 1.18 {
             score += 2.4;
             reasons.push(format!("size {relative:.2}x body"));
@@ -1170,7 +1709,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
             continue;
         }
         let lower = line.text.trim().to_ascii_lowercase();
-        let is_detail_role = (marker_grammar && explicit_level.is_some())
+        let is_detail_role = (marker_grammar && explicit_level.is_some() && !appendix)
             || (marker_grammar
                 && marker_kind(&line.text).is_none()
                 && explicit_level.is_none()
@@ -1185,7 +1724,10 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 && !emphasized(&line.font)
                 && line.x0 > line.page_width * 0.25
                 && width_ratio < 0.55)
-            || (academic_hierarchy && display_font(&line.font) && !emphasized(&line.font));
+            || (academic_hierarchy
+                && display_font(&line.font)
+                && !emphasized(&line.font)
+                && !(relative >= 1.08 && explicit_level.is_some()));
         let role = if structural_block_label(&line.text)
             || lower.starts_with("effective ")
             || lower == "for the"
@@ -1193,6 +1735,8 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
             "detail"
         } else if line.text.trim().eq_ignore_ascii_case("abstract") && line.page == 1 {
             "abstract"
+        } else if cover_display {
+            "document_title"
         } else if is_detail_role {
             "detail"
         } else if line.page == 1
@@ -1204,8 +1748,21 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         } else {
             "heading"
         };
+        if role == "detail" && structural_block_label(trimmed) {
+            reasons.push("inline structural label".into());
+        }
+        if level.is_none() && marker_kind(trimmed).is_none() {
+            reasons.push("unnumbered display".into());
+        }
+        if line.ocr_layer {
+            reasons.push("text over a page-size image".into());
+            if scan_display && level.is_none() {
+                score = score.min(4.9);
+            }
+        }
         output.push(make_candidate(line, level, score, reasons, role, index));
     }
+    output.sort_by_key(|item| item.extra["raw_index"].as_f64().unwrap_or_default() as usize);
     if legal_grammar {
         for item in &mut output {
             if let Some(level) = legal_level(&item.text) {
@@ -1289,7 +1846,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 let index = item.extra["raw_index"].as_f64().unwrap_or(0.0) as usize;
                 item.role = if front_matter_heading(&item.text) {
                     "heading"
-                } else if largest > 0.0 && lines[index].size >= largest * 0.90 {
+                } else if item.page == 1 && largest > 0.0 && lines[index].size >= largest * 0.90 {
                     "document_title"
                 } else {
                     "detail"
@@ -1336,59 +1893,21 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 .filter(|text| !text.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            item.source_line_ids.clear();
+            for (i, line) in lines.iter().enumerate().take(last + 1).skip(first) {
+                include_line(item, line, i);
+            }
             item.reasons.push("multiline cover title composed".into());
         }
     }
-    let mut unknown_styles: HashMap<String, usize> = HashMap::new();
-    for item in &output {
-        if item.level.is_none() {
-            let index = item.extra["raw_index"].as_f64().unwrap_or(0.0) as usize;
-            *unknown_styles.entry(style(lines[index])).or_default() += 1;
-        }
-    }
-    let mut recurring: Vec<_> = unknown_styles
-        .into_iter()
-        .filter(|(_, count)| *count >= 2)
-        .map(|(key, _)| key)
-        .collect();
-    if output.iter().filter(|item| item.level.is_none()).count() >= 2 {
-        if recurring.len() >= 2 {
-            recurring.sort_by(|left, right| {
-                let l = left
-                    .rsplit_once('|')
-                    .and_then(|(_, x)| x.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let r = right
-                    .rsplit_once('|')
-                    .and_then(|(_, x)| x.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                r.total_cmp(&l)
-            });
-            for item in &mut output {
-                if item.level.is_none() {
-                    let index = item.extra["raw_index"].as_f64().unwrap_or(0.0) as usize;
-                    item.level = recurring
-                        .iter()
-                        .position(|key| *key == style(lines[index]))
-                        .map(|position| position as u8 + 1);
-                }
-            }
-        } else {
-            for item in &mut output {
-                if item.level.is_none() {
-                    item.level = Some(1);
-                }
-            }
-        }
-    }
+    repeated_cover(&mut output, lines, body_size);
+    let mut covers = HashSet::new();
+    output.retain(|c| c.role != "document_title" || covers.insert(c.source_line_ids.clone()));
     let mut composed = Vec::new();
     let mut index = 0;
     while index < output.len() {
         let mut item = output[index].clone();
-        let is_book_label = {
-            let lower = item.text.to_ascii_lowercase();
-            lower.starts_with("chapter ") || lower.starts_with("part ")
-        };
+        let is_book_label = { standalone_book_label(&item.text) };
         let label_top = item.extra.get("top").and_then(Value::as_f64).unwrap_or(0.0);
         let mut composed_from_candidate = false;
         if is_book_label && index + 1 < output.len() {
@@ -1411,6 +1930,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                 let mut prev_bottom = lines[first_title_raw].bottom;
                 let mut prev_size = lines[first_title_raw].size;
                 item.text = format!("{} {}", item.text, title.text);
+                include_line(&mut item, lines[first_title_raw], first_title_raw);
                 item.level = item.level.or(Some(1));
                 item.reasons.push("book label and title composed".into());
                 composed_from_candidate = true;
@@ -1432,6 +1952,7 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                         && cont_line.top - prev_bottom <= prev_size.max(8.0) * 1.8
                     {
                         item.text = format!("{} {}", item.text, cont.text);
+                        include_line(&mut item, cont_line, cont_raw);
                         prev_bottom = cont_line.bottom;
                         prev_size = cont_line.size;
                         extra_lines += 1;
@@ -1476,12 +1997,17 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                     && !next_text.is_empty()
                     && next_text.chars().count() <= 80
                     && next_is_display
-                    && !furniture.contains(&furniture_signature(next_line))
+                    && !furniture[raw_index + offset]
                     && number_level(next_text).is_none()
                     && section_sign_heading(next_text).is_none()
                     && !standalone_book_label(next_text)
                 {
-                    item.text = format!("{} {}", item.text, next_text);
+                    item.text = format!(
+                        "{} {}",
+                        item.text,
+                        next_text.split_whitespace().collect::<Vec<_>>().join(" ")
+                    );
+                    include_line(&mut item, next_line, raw_index + offset);
                     if offset == 1 {
                         item.level = item.level.or(Some(1));
                         item.reasons.push("book label and title composed".into());
@@ -1527,38 +2053,37 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 item.reasons.push("same-baseline fragments composed".into());
-                item.extra
-                    .insert("x0".into(), Value::from(left.x0.min(right.x0)));
-                item.extra
-                    .insert("x1".into(), Value::from(left.x1.max(right.x1)));
+                include_line(&mut item, right, right_index);
                 index += 1;
             }
         }
         joined.push(item);
         index += 1;
     }
-    let mut composed = joined;
-    let edge_snapshot: Vec<_> = composed
-        .iter()
-        .map(|item| {
-            let top = item
-                .extra
-                .get("top")
-                .and_then(Value::as_f64)
-                .unwrap_or(f64::MAX);
-            let page_height = item
-                .extra
-                .get("page_height")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0);
-            (
-                item.page,
+    let mut composed = join_display_titles(joined, lines, body_size);
+    join_numbered_continuations(&mut composed, lines, &line_styles, &body_style);
+    let mut edge_snapshot = HashMap::new();
+    for item in &composed {
+        let top = item
+            .extra
+            .get("top")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::MAX);
+        let page_height = item
+            .extra
+            .get("page_height")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        edge_snapshot
+            .entry(item.page)
+            .or_insert_with(Vec::new)
+            .push((
                 top < page_height * 0.12,
                 normalized_title(&item.text),
                 section_sign_marker(&item.text),
-            )
-        })
-        .collect();
+                item.extra["raw_index"].as_f64().unwrap_or_default() as usize,
+            ));
+    }
     composed.retain(|item| {
         let top = item
             .extra
@@ -1576,11 +2101,12 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         let exact = normalized_title(&item.text);
         let stripped = strip_edge_folio(&item.text);
         let sec = section_sign_marker(&item.text);
-        !edge_snapshot
+        let idx = item.extra["raw_index"].as_f64().unwrap_or_default() as usize;
+        !edge_snapshot[&item.page]
             .iter()
-            .any(|(page, other_is_edge, other, other_sec)| {
-                if *page != item.page {
-                    return false;
+            .any(|(other_is_edge, other, other_sec, other_idx)| {
+                if other == &exact && lines[*other_idx].size > lines[idx].size * 1.10 {
+                    return true;
                 }
                 let matches_key = |key: &str| {
                     !key.is_empty()
@@ -1633,54 +2159,51 @@ pub fn headings(raw_lines: &[RawLine]) -> Vec<Candidate> {
         }
         true
     });
-    if reading_order_ambiguous {
-        for item in &mut composed {
+    // Ignore suppressed running heads when ranking section styles.
+    assign_display_levels(&mut composed, lines);
+    let parsed_toc = toc_links::extract_toc_entries(raw_lines, &toc_regions);
+    if !parsed_toc.is_empty() {
+        crate::contents::reinforce(&mut composed, &parsed_toc);
+        crate::contents::align(&mut composed, &parsed_toc, raw_lines, lines);
+    }
+    for item in &mut composed {
+        if let Some(title) = tidy_section_prefix(&item.text) {
+            item.text = title;
+            item.reasons
+                .push("joined spaced decimal section marker".into());
+        }
+        if ambiguous_pages.contains(&item.page) {
             item.extra
                 .insert("reading_order_ambiguous".into(), Value::Bool(true));
         }
     }
-    let parsed_toc = toc_links::extract_toc_entries(raw_lines, &toc_regions);
-    let toc_entries: Vec<(String, u32)> = parsed_toc
-        .into_iter()
-        .filter_map(|entry| {
-            (!entry.printed_page_is_roman)
-                .then_some(entry.printed_page_num.map(|num| (entry.title, num)))
-                .flatten()
-        })
-        .collect();
-    let mut offsets = Vec::new();
-    for item in &composed {
-        let body = normalized_title(&item.text);
-        if let Some((_, printed_page)) = toc_entries.iter().find(|(title, _)| {
-            let toc = normalized_title(title);
-            toc.len() >= 4 && (body.contains(&toc) || toc.contains(&body))
-        }) {
-            offsets.push(item.page as i64 - *printed_page as i64);
-        }
-    }
-    let offset = offsets
-        .into_iter()
-        .fold(HashMap::new(), |mut counts, value| {
-            *counts.entry(value).or_insert(0usize) += 1;
-            counts
-        })
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(value, _)| value);
-    if let Some(offset) = offset {
+    if include_metadata {
         for item in &mut composed {
-            let body = normalized_title(&item.text);
-            if toc_entries.iter().any(|(title, printed_page)| {
-                let toc = normalized_title(title);
-                toc.len() >= 4
-                    && (body.contains(&toc) || toc.contains(&body))
-                    && item.page as i64 - *printed_page as i64 == offset
-            }) {
-                item.reasons.push("printed TOC ordered match".into());
-                item.confidence = (item.confidence + 0.07).min(0.98);
-                item.extra
-                    .insert("printed_page_offset".into(), Value::from(offset));
-            }
+            let i = item.extra["raw_index"].as_f64().unwrap_or_default() as usize;
+            let line = lines[i];
+            let key = &line_styles[i];
+            let page_only = item.is_page_only();
+            let template = if starts_with_book_unit(&item.text, "chapter", false) {
+                "chapter_opening"
+            } else if item.page.is_multiple_of(2) {
+                "left_body"
+            } else {
+                "right_body"
+            };
+            let fields = serde_json::json!({
+                "reading_order":i, "char_count":item.text.chars().count(),
+                "font":if page_only {""} else {&line.font},
+                "size":if page_only {0.} else {line.size},
+                "style_key":if page_only {""} else {key},
+                "cluster_count":if page_only {0} else {style_lines[key]},
+                "repeated_furniture":false,
+                "region_id":0,"column_id":0,
+                "page_template":template, "extraction_mode":if line.ocr_layer {"ocr-layer"} else {"digital"},
+                "role_scores":{(item.role.clone()):item.confidence},
+                "hierarchy_confidence":item.hierarchy_confidence(),
+                "hierarchy_alternatives":item.hierarchy_alternatives(),
+            });
+            item.extra.extend(fields.as_object().unwrap().clone());
         }
     }
     composed
@@ -1703,6 +2226,7 @@ mod tests {
             font: "Body".into(),
             size: 10.0,
             ink_density: None,
+            ocr_layer: false,
         }
     }
 
@@ -1715,10 +2239,113 @@ mod tests {
             lines.push(line(page, "ordinary body text", 200.0));
         }
         let references: Vec<_> = lines.iter().collect();
-        let signatures = furniture_signatures(&references);
-        assert!(signatures.contains(&furniture_signature(&lines[0])));
-        assert!(signatures.contains(&furniture_signature(&lines[1])));
-        assert!(!signatures.contains(&furniture_signature(&lines[2])));
+        let mask = furniture_mask(&references, 10.);
+        assert!(mask[0]);
+        assert!(mask[1]);
+        assert!(!mask[2]);
+    }
+
+    #[test]
+    fn ignores_fixed_proof_stamps_but_keeps_numbered_displays() {
+        let mut lines = Vec::new();
+        for page in 1..=5 {
+            for (title, top) in [
+                (format!("Chapter {page}"), 50.),
+                ("Unrevised draft".into(), 390.),
+                (format!("Example {page}"), 430.),
+            ] {
+                let mut row = line(page, &title, top);
+                row.size = 20.;
+                row.x0 = 180.;
+                row.x1 = 420.;
+                lines.push(row);
+            }
+        }
+        let references: Vec<_> = lines.iter().collect();
+        assert_eq!(
+            furniture_mask(&references, 10.),
+            [false, true, false].repeat(5)
+        );
+    }
+
+    #[test]
+    fn repeated_title_pages_keep_connecting_words_and_drop_duplicate_imprints() {
+        let mut lines = Vec::new();
+        for page in 1..=2 {
+            for (text, size, top) in [
+                ("A HANDY GUIDE", 16., 110.),
+                ("TO", 12., 135.),
+                ("TREES", 16., 160.),
+                ("PUBLISHED BY THE SOCIETY", 12., 500.),
+            ] {
+                let mut row = line(page, text, top);
+                row.size = size;
+                row.x0 = 150.;
+                row.x1 = 450.;
+                lines.push(row);
+            }
+        }
+        for i in 0..16 {
+            lines.push(line(
+                3,
+                "A field sample includes leaves, stems, and roots.",
+                100. + i as f64 * 16.,
+            ));
+        }
+        let refs: Vec<_> = lines.iter().collect();
+        let mut titles: Vec<_> = lines
+            .iter()
+            .take(8)
+            .enumerate()
+            .filter(|(_, l)| l.text != "TO")
+            .map(|(index, l)| make_candidate(l, None, 6., vec![], "heading", index))
+            .collect();
+        repeated_cover(&mut titles, &refs, 10.);
+        assert_eq!(titles.len(), 3);
+        assert_eq!(titles[0].text, "A HANDY GUIDE TO TREES");
+        assert_eq!(titles[0].role, "document_title");
+        assert_eq!(titles[0].source_line_ids.len(), 3);
+        assert!(titles[1..].iter().all(|c| c.role == "detail"));
+    }
+
+    #[test]
+    fn smaller_recurring_displays_nest_under_chapters() {
+        let mut lines = Vec::new();
+        for (page, title, section) in [(1, "Rivers", "Banks"), (2, "Lakes", "Shores")] {
+            for (text, size, top) in [
+                (format!("Chapter {page}"), 21., 75.),
+                (title.into(), 21., 100.),
+                (section.into(), 15., 310.),
+            ] {
+                let mut row = line(page, &text, top);
+                row.size = size;
+                row.font = "Helvetica-Bold".into();
+                lines.push(row);
+            }
+            for i in 0..20 {
+                let y = 130. + (i % 10) as f64 * 14. + (i / 10) as f64 * 210.;
+                lines.push(line(
+                    page,
+                    "Vegetation marks the height of water in past seasons.",
+                    y,
+                ));
+            }
+        }
+        let headings = headings(&lines);
+        let titles: Vec<_> = headings
+            .iter()
+            .filter(|c| c.role == "heading")
+            .map(|c| (c.text.as_str(), c.level.unwrap()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Chapter 1 Rivers", 1),
+                ("Banks", 2),
+                ("Chapter 2 Lakes", 1),
+                ("Shores", 2)
+            ]
+        );
     }
 
     #[test]
@@ -1747,6 +2374,10 @@ mod tests {
         assert!(structural_block_label("E xample 0.1 A graph"));
         assert!(structural_block_label("Theorem 2"));
         assert!(!structural_block_label("Experimental setup"));
+        assert!(!structural_block_label("1.2 Problem Statement"));
+        assert!(!structural_block_label("Table of Contents"));
+        assert!(structural_block_label("1.2 Definition. A set is closed"));
+        assert!(structural_block_label("Exercise 4.7"));
     }
 
     #[test]
@@ -1780,6 +2411,27 @@ mod tests {
         assert_eq!(book_level("part of the wave function", false, true), None);
         assert_eq!(book_level("Part of the system", false, true), None);
         assert_eq!(book_level("chapter discusses energy", false, true), None);
+    }
+
+    #[test]
+    fn adjacent_equations_and_margin_folios_are_not_sections() {
+        let mut left = line(4, "f(x) =", 150.);
+        let mut right = line(4, "1. The resulting sequence", 150.5);
+        right.x0 = left.x1 + 3.;
+        assert!(attached_to_equation(&right, &[&left, &right]));
+        left.top = 180.;
+        assert!(!attached_to_equation(&right, &[&left, &right]));
+        let heading = line(6, "§3.S. Approximations", 35.);
+        let mut folio = line(6, "42", 35.5);
+        folio.x0 = heading.x1 + 80.;
+        assert!(beside_margin_folio(&heading, &[&heading, &folio]));
+        folio.top = 70.;
+        assert!(!beside_margin_folio(&heading, &[&heading, &folio]));
+        assert_eq!(
+            tidy_section_prefix("§3. 5. Approximations").as_deref(),
+            Some("§3.5. Approximations")
+        );
+        assert!(tidy_section_prefix("§ 6. Energy").is_none());
     }
 
     #[test]

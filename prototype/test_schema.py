@@ -16,7 +16,11 @@ class SchemaContractTests(unittest.TestCase):
 
     def test_line_and_region_dataclasses_match_schema(self):
         schema = json.loads(SCHEMA.read_text())
-        self.assertEqual(set(schema["$defs"]["line"]["properties"]), {field.name for field in fields(Line)})
+        rust_evidence = {"raw_index", "page_label", "reading_order_ambiguous", "printed_page_offset",
+                         "toc_source_page", "toc_rects", "page_only"}
+        line = schema["$defs"]["line"]
+        self.assertEqual(set(line["properties"]), {field.name for field in fields(Line)} | rust_evidence)
+        self.assertTrue(rust_evidence.isdisjoint(line["required"]))
         self.assertEqual(set(schema["$defs"]["region"]["properties"]), {field.name for field in fields(PageRegion)})
         self.assertEqual(set(schema["$defs"]["word"]["properties"]), {field.name for field in fields(WordObject)})
         self.assertEqual(set(schema["$defs"]["style_run"]["properties"]), {field.name for field in fields(StyleRun)})

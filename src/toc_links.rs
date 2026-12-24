@@ -1,7 +1,12 @@
-use crate::{extract::RawLine, ir::Candidate};
+use crate::{
+    extract::RawLine,
+    folios::{self, FolioRange},
+    ir::Candidate,
+};
 use lopdf::{Document, Object, ObjectId, dictionary};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TocLinkMode {
@@ -72,6 +77,8 @@ pub struct VisualRect {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ParsedTocEntry {
+    #[serde(skip)]
+    pub title_size: f64,
     pub page: u32,
     pub title: String,
     pub printed_page: Option<String>,
@@ -112,6 +119,8 @@ pub struct TocLinkPlan {
     pub schema_version: &'static str,
     pub toc_pages: Vec<TocPageRegion>,
     pub arabic_page_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arabic_ranges: Vec<FolioRange>,
     pub roman_page_offset: Option<i64>,
     pub parsed_count: usize,
     pub existing_links_count: usize,
@@ -342,6 +351,13 @@ impl<'a> VisualRow<'a> {
             .join(" ")
     }
 
+    fn title_size(&self) -> f64 {
+        self.fragments
+            .iter()
+            .max_by_key(|l| l.text.chars().filter(|c| c.is_alphabetic()).count())
+            .map_or(0., |l| l.size)
+    }
+
     fn rect(&self) -> VisualRect {
         VisualRect {
             x0: self.x0,
@@ -356,7 +372,15 @@ fn group_into_visual_rows<'a>(lines: &[&'a RawLine]) -> Vec<VisualRow<'a>> {
     if lines.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<&'a RawLine> = lines.to_vec();
+    let mut sorted: Vec<&'a RawLine> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            !l.text
+                .chars()
+                .all(|c| c.is_control() || c.is_whitespace() || c == '�')
+        })
+        .collect();
     sorted.sort_by(|a, b| a.top.total_cmp(&b.top).then_with(|| a.x0.total_cmp(&b.x0)));
     let mut groups: Vec<Vec<&'a RawLine>> = Vec::new();
     for line in sorted {
@@ -439,33 +463,97 @@ fn detect_two_column_split(lines: &[&RawLine]) -> Option<f64> {
     }
 }
 
+// A third column can straddle the centre of the page. Look for repeated
+// right edges of folios, independently of how the text objects are ordered.
+// A single rail of detached page numbers is not evidence of columns.
+fn folio_column_cuts(lines: &[&RawLine], width: f64) -> Vec<f64> {
+    if lines.len() < 12 {
+        return Vec::new();
+    }
+    let mut edges: Vec<f64> = lines
+        .iter()
+        .filter(|l| {
+            l.x1 > width * 0.20
+                && l.x1 <= width
+                && l.text
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|s| parse_arabic_page(s).is_some())
+        })
+        .map(|l| l.x1)
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    let mut rails = Vec::new();
+    let mut edges = edges.as_slice();
+    while !edges.is_empty() {
+        let end = edges.partition_point(|x| *x <= edges[0] + 4.);
+        if end >= 4 {
+            rails.push(edges[end - 1]);
+        }
+        edges = &edges[end..];
+    }
+    if !(2..=4).contains(&rails.len())
+        || rails
+            .windows(2)
+            .any(|pair| pair[1] - pair[0] < width * 0.17)
+    {
+        return Vec::new();
+    }
+    let mut left = 0.;
+    for &rail in &rails {
+        let substantial = lines
+            .iter()
+            .filter(|l| {
+                l.x0 >= left
+                    && l.x1 <= rail + 2.
+                    && l.text.chars().filter(|c| c.is_alphabetic()).take(5).count() >= 5
+            })
+            .count();
+        if substantial < 4 {
+            return Vec::new();
+        }
+        let crossing = lines
+            .iter()
+            .filter(|l| l.x0 < rail && l.x1 > rail + 6.)
+            .count();
+        if crossing > (lines.len() / 16).max(2) {
+            return Vec::new();
+        }
+        left = rail + 2.;
+    }
+    rails.pop();
+    rails.into_iter().map(|rail| rail + 3.).collect()
+}
+
 fn split_page_columns<'a>(lines: &[&'a RawLine]) -> Vec<(f64, f64, Vec<&'a RawLine>)> {
     if lines.is_empty() {
         return Vec::new();
     }
     let page_width = lines[0].page_width.max(1.0);
-    if let Some(cut) = detect_two_column_split(lines) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for &l in lines {
-            let cx = (l.x0 + l.x1) * 0.5;
-            if cx < cut {
-                left.push(l);
-            } else {
-                right.push(l);
-            }
-        }
-        let mut cols = Vec::new();
-        if !left.is_empty() {
-            cols.push((0.0, cut, left));
-        }
-        if !right.is_empty() {
-            cols.push((cut, page_width, right));
-        }
-        cols
-    } else {
-        vec![(0.0, page_width, lines.to_vec())]
+    let mut cuts = folio_column_cuts(lines, page_width);
+    if cuts.is_empty()
+        && let Some(cut) = detect_two_column_split(lines)
+    {
+        cuts.push(cut);
     }
+    cuts.push(page_width);
+    let mut left = 0.;
+    let mut columns = Vec::new();
+    for cut in cuts {
+        let column: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|l| {
+                let cx = (l.x0 + l.x1) * 0.5;
+                cx >= left && cx < cut
+            })
+            .collect();
+        if !column.is_empty() {
+            columns.push((left, cut, column));
+        }
+        left = cut;
+    }
+    columns
 }
 
 /// Extract `(title, raw_page_token, numeric_page, is_roman)` from a visual row
@@ -596,32 +684,43 @@ fn split_dot_leader_and_page(text: &str) -> Option<(&str, &str, u32, bool)> {
 }
 
 fn clean_toc_title(raw: &str) -> String {
-    let mut s = raw.trim().to_owned();
-    // Strip trailing dot leaders (`. . .`, `....`, `…`).
-    loop {
-        let before_len = s.len();
-        s = s.trim_end().to_owned();
-        if s.ends_with("...") || s.ends_with(". .") || s.ends_with('…') {
-            s = s
-                .trim_end_matches(|c: char| c == '.' || c == '…' || c.is_whitespace())
-                .to_owned();
-        }
-        if s.len() == before_len {
-            break;
-        }
-    }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Decorative leaders can extract as bullets, replacement glyphs, or
+    // control characters. Keep a title's own punctuation (including ellipses).
+    let trimmed = raw.trim();
+    let prefix = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c, '.' | '·' | '•' | '�' | '…')
+    });
+    let tail = &trimmed[prefix.len()..];
+    let end = if tail.chars().filter(|c| !c.is_whitespace()).count() >= 2 || tail.contains('�') {
+        prefix
+    } else {
+        trimmed
+    };
+    end.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn has_enough_title_letters(title: &str) -> bool {
     let letters = title.chars().filter(|c| c.is_alphabetic()).count();
-    letters >= 3 && title.chars().count() <= 180
+    (letters >= 3
+        || (letters == 2
+            && title
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .all(char::is_uppercase)))
+        && title.chars().count() <= 180
 }
 
 fn is_toc_page_furniture(row: &VisualRow<'_>) -> bool {
     let text = row.joined_text();
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|c| c.is_control() || c.is_whitespace() || c == '�')
+    {
         return true;
     }
     if is_explicit_toc_title(trimmed) {
@@ -832,7 +931,7 @@ pub fn detect_toc_regions(lines: &[RawLine]) -> BTreeMap<u32, TocPageRegion> {
             .map(|r| r.page_height)
             .unwrap_or(792.0);
 
-        // On a two-column page, check if ONLY ONE column holds the TOC (e.g. iOlius p. 1 & p. 2).
+        // On a two-column page, check whether only one column holds the TOC.
         let active_cols: Vec<&ColumnInfo<'_>> = if cols.len() > 1 {
             let toc_cols: Vec<&ColumnInfo<'_>> = cols
                 .iter()
@@ -947,6 +1046,40 @@ pub fn detect_toc_regions(lines: &[RawLine]) -> BTreeMap<u32, TocPageRegion> {
     regions
 }
 
+// Credits below a dense list can contain year-like trailing numbers or
+// start with digits. Require a separated block of smaller type, a shift in
+// alignment and no further leaders. A lone final entry is never trimmed.
+fn trim_small_print(rows: &mut Vec<&VisualRow<'_>>, left: f64, right: f64) {
+    for start in rows.len().saturating_sub(16).max(8)..rows.len().saturating_sub(2) {
+        let row = rows[start];
+        let prev = rows[start - 1];
+        if row.top < row.page_height * 0.65
+            || row.top - prev.bottom < prev.title_size() * 1.8
+            || (row.x0 - prev.x0).abs() < prev.title_size() * 2.
+        {
+            continue;
+        }
+        let previous = &rows[start - 8..start];
+        if previous
+            .iter()
+            .filter(|r| parse_row_with_page(r, left, right).is_some())
+            .count()
+            < 6
+        {
+            continue;
+        }
+        let mut sizes: Vec<_> = previous.iter().map(|r| r.title_size()).collect();
+        sizes.sort_by(f64::total_cmp);
+        if rows[start..].iter().all(|r| {
+            let text = r.joined_text();
+            r.title_size() < sizes[4] * 0.9 && !has_any_dot_leader(&text) && !text.contains("���")
+        }) {
+            rows.truncate(start);
+            return;
+        }
+    }
+}
+
 /// Extract parsed TOC entries (with line rectangles) from all detected TOC regions.
 pub fn extract_toc_entries(
     lines: &[RawLine],
@@ -973,8 +1106,9 @@ pub fn extract_toc_entries(
         };
         for (col_x0, col_x1, clines) in cols {
             let rows = group_into_visual_rows(&clines);
-            let content_rows: Vec<&VisualRow<'_>> =
+            let mut content_rows: Vec<&VisualRow<'_>> =
                 rows.iter().filter(|r| !is_toc_page_furniture(r)).collect();
+            trim_small_print(&mut content_rows, col_x0, col_x1);
 
             let mut i = 0;
             while i < content_rows.len() {
@@ -983,6 +1117,7 @@ pub fn extract_toc_entries(
                     parse_row_with_page(row, col_x0, col_x1)
                 {
                     entries.push(ParsedTocEntry {
+                        title_size: row.title_size(),
                         page,
                         title,
                         printed_page: Some(raw_page),
@@ -1051,6 +1186,7 @@ pub fn extract_toc_entries(
                             .join(" ");
                         let rects = wrapped_rows.iter().map(|r| r.rect()).collect();
                         entries.push(ParsedTocEntry {
+                            title_size: row.title_size(),
                             page,
                             title: combined_title,
                             printed_page: Some(raw_page),
@@ -1084,6 +1220,7 @@ pub fn extract_toc_entries(
                         || lower_cleaned.starts_with("appendix "))
                 {
                     entries.push(ParsedTocEntry {
+                        title_size: row.title_size(),
                         page,
                         title: cleaned,
                         printed_page: None,
@@ -1123,9 +1260,9 @@ fn starts_with_section_marker(text: &str) -> bool {
         && stripped.chars().any(|c| c.is_ascii_digit())
 }
 
-fn normalize_alnum(value: &str) -> String {
+pub(crate) fn normalize_alnum(value: &str) -> String {
     value
-        .chars()
+        .nfkd()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
@@ -1187,53 +1324,64 @@ fn strip_leading_marker(text: &str) -> String {
     s.to_owned()
 }
 
-fn title_match_score(toc_title: &str, heading_text: &str) -> f64 {
-    let a_full = normalize_alnum(toc_title);
-    let b_full = normalize_alnum(heading_text);
-    if a_full.len() < 3 || b_full.len() < 3 {
-        return 0.0;
-    }
-    if a_full == b_full {
-        return 1.0;
-    }
-    let a_core = normalize_alnum(&strip_leading_marker(toc_title));
-    let b_core = normalize_alnum(&strip_leading_marker(heading_text));
-    if a_core.len() >= 4 && a_core == b_core {
-        return 0.94;
-    }
-    // Check clean substring containment (e.g., heading has composed chapter prefix).
-    let (short, long) = if a_core.len() <= b_core.len() {
-        (&a_core, &b_core)
-    } else {
-        (&b_core, &a_core)
-    };
-    if short.len() >= 8 && long.contains(short.as_str()) {
-        let ratio = short.len() as f64 / long.len().max(1) as f64;
-        if ratio >= 0.65 {
-            return 0.84 + 0.08 * ratio;
+/// Normalize each heading once, instead of once per potential TOC pair.
+struct TitleKey {
+    full: String,
+    core: String,
+    tokens: HashSet<String>,
+}
+
+impl TitleKey {
+    fn new(text: &str) -> Self {
+        let stripped = strip_leading_marker(text);
+        let tokens = stripped
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(normalize_alnum)
+            .collect();
+        Self {
+            full: normalize_alnum(text),
+            core: normalize_alnum(&stripped),
+            tokens,
         }
     }
-    // Token Jaccard on words >= 3 characters.
-    let tokens = |s: &str| -> HashSet<String> {
-        strip_leading_marker(s)
-            .split(|c: char| !c.is_alphanumeric())
-            .map(|w| w.to_ascii_lowercase())
-            .filter(|w| w.len() >= 3)
-            .collect()
-    };
-    let ta = tokens(toc_title);
-    let tb = tokens(heading_text);
-    if ta.len() >= 2 && tb.len() >= 2 {
-        let intersection = ta.intersection(&tb).count();
-        let union = ta.union(&tb).count();
-        if intersection >= 2 && union > 0 {
-            let jaccard = intersection as f64 / union as f64;
-            if jaccard >= 0.68 {
-                return 0.72 + 0.16 * jaccard;
+
+    fn score(&self, other: &Self) -> f64 {
+        if self.full.len() < 3 || other.full.len() < 3 {
+            return 0.;
+        }
+        if self.full == other.full {
+            return 1.;
+        }
+        if self.core.len() >= 4 && self.core == other.core {
+            return 0.94;
+        }
+        let (short, long) = if self.core.len() <= other.core.len() {
+            (&self.core, &other.core)
+        } else {
+            (&other.core, &self.core)
+        };
+        if short.len() >= 8 && short.len() * 100 >= 65 * long.len() && long.contains(short.as_str())
+        {
+            return 0.84 + 0.08 * short.len() as f64 / long.len() as f64;
+        }
+        if self.tokens.len() >= 2 && other.tokens.len() >= 2 {
+            let common = self.tokens.intersection(&other.tokens).count();
+            if common >= 2 {
+                let jaccard =
+                    common as f64 / (self.tokens.len() + other.tokens.len() - common) as f64;
+                if jaccard >= 0.68 {
+                    return 0.72 + 0.16 * jaccard;
+                }
             }
         }
+        0.
     }
-    0.0
+}
+
+#[cfg(test)]
+fn title_match_score(toc_title: &str, heading_text: &str) -> f64 {
+    TitleKey::new(toc_title).score(&TitleKey::new(heading_text))
 }
 
 fn learn_mode_offset(votes: &[i64], min_votes: usize) -> Option<i64> {
@@ -1247,7 +1395,8 @@ fn learn_mode_offset(votes: &[i64], min_votes: usize) -> Option<i64> {
     let (&best_offset, &best_count) = counts
         .iter()
         .max_by(|(off_a, cnt_a), (off_b, cnt_b)| cnt_a.cmp(cnt_b).then_with(|| off_b.cmp(off_a)))?;
-    (best_count >= min_votes).then_some(best_offset)
+    (best_count >= min_votes && counts.values().filter(|&&n| n == best_count).count() == 1)
+        .then_some(best_offset)
 }
 
 /// Infer printed-to-physical page offsets from consecutive printed page numbers
@@ -1309,16 +1458,21 @@ fn learn_folio_offsets(
     }
 
     let pick_verified = |map: HashMap<i64, HashSet<u32>>, min_pages: usize| -> Option<i64> {
-        map.into_iter()
+        let mut choices: Vec<_> = map
+            .into_iter()
             .filter_map(|(offset, pages)| {
                 if pages.len() < min_pages {
                     return None;
                 }
-                let has_adjacent = pages.iter().any(|&p| pages.contains(&(p + 1)));
+                let has_adjacent = pages
+                    .iter()
+                    .any(|&p| p.checked_add(1).is_some_and(|q| pages.contains(&q)));
                 has_adjacent.then_some((offset, pages.len()))
             })
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(offset, _)| offset)
+            .collect();
+        choices.sort_unstable_by_key(|pair| std::cmp::Reverse(pair.1));
+        let &(offset, hits) = choices.first()?;
+        (choices.get(1).is_none_or(|pair| pair.1 < hits)).then_some(offset)
     };
 
     (
@@ -1332,6 +1486,7 @@ fn learn_folio_offsets(
 /// when heading inference did not emit a candidate on that page (e.g., uniform-font OCR
 /// textbooks or unnumbered front-matter headings).
 fn match_raw_line_on_page(toc_title: &str, page_lines: &[&RawLine]) -> Option<(f64, f64, String)> {
+    let key = TitleKey::new(toc_title);
     let entry_has_marker = starts_with_section_marker(toc_title);
     let mut best: Option<(f64, f64, f64, String)> = None; // (rank_score, top, page_height, text)
 
@@ -1347,7 +1502,7 @@ fn match_raw_line_on_page(toc_title: &str, page_lines: &[&RawLine]) -> Option<(f
             let in_top_header_zone = row.top <= h * 0.085;
             let row_h = (row.bottom - row.top).max(8.0);
 
-            let mut candidate_score = title_match_score(toc_title, single_trimmed);
+            let mut candidate_score = key.score(&TitleKey::new(single_trimmed));
             let mut candidate_text = single_trimmed.to_owned();
 
             // Also check a wrapped 2-row heading starting at `row` within the same column.
@@ -1360,7 +1515,7 @@ fn match_raw_line_on_page(toc_title: &str, page_lines: &[&RawLine]) -> Option<(f
                     && next.top - row.bottom <= row_h.max(next_h) * 1.6
                 {
                     let combined = format!("{single_trimmed} {next_trimmed}");
-                    let combined_score = title_match_score(toc_title, &combined);
+                    let combined_score = key.score(&TitleKey::new(&combined));
                     if combined_score > candidate_score + 0.02 {
                         candidate_score = combined_score;
                         candidate_text = combined;
@@ -1405,10 +1560,40 @@ pub fn plan_toc_links(
     page_labels: &BTreeMap<u32, String>,
     page_count: u32,
 ) -> TocLinkPlan {
+    plan_toc_links_in_range(lines, candidates, page_labels, page_count, 1..=page_count)
+}
+
+pub(crate) fn entry_id(page: u32, index: usize) -> String {
+    format!("p{page}-entry{}", index + 1)
+}
+
+/// Never extrapolate a locally learned offset beyond the inspected pages.
+/// Explicit unique PDF labels are available even outside this range.
+pub fn plan_toc_links_in_range(
+    lines: &[RawLine],
+    candidates: &[Candidate],
+    page_labels: &BTreeMap<u32, String>,
+    page_count: u32,
+    inspected: std::ops::RangeInclusive<u32>,
+) -> TocLinkPlan {
     let regions = detect_toc_regions(lines);
     let entries = extract_toc_entries(lines, &regions);
-    let body_candidates: Vec<&Candidate> =
-        candidates.iter().filter(|c| c.role != "contents").collect();
+    let runs = folios::verified_ranges(lines);
+    let conflicting = runs.is_none();
+    let arabic_ranges = runs.unwrap_or_default();
+    let segmented = arabic_ranges.len() > 1;
+    let body_candidates: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.role != "contents" && !c.is_page_only())
+        .map(|c| (c, TitleKey::new(&c.text)))
+        .collect();
+    let mut pages: BTreeMap<u32, Vec<_>> = BTreeMap::new();
+    let mut exact: HashMap<&str, Vec<_>> = HashMap::new();
+    for (c, key) in &body_candidates {
+        pages.entry(c.page).or_default().push((*c, key));
+        exact.entry(key.full.as_str()).or_default().push(*c);
+    }
+    let keys: Vec<_> = entries.iter().map(|e| TitleKey::new(&e.title)).collect();
 
     // Index non-TOC raw lines by page in visual top-to-bottom order so offset/page-label
     // resolutions can still recover exact mid-page `target_top` destinations.
@@ -1427,6 +1612,7 @@ pub fn plan_toc_links(
     }
 
     // Build reverse lookup from displayed PDF page label -> physical page.
+    // A repeated label cannot identify a physical page. Reserve zero for ambiguity.
     let mut exact_label_map: HashMap<String, u32> = HashMap::new();
     let mut lower_label_map: HashMap<String, u32> = HashMap::new();
     for (&phys_page, label) in page_labels {
@@ -1434,9 +1620,11 @@ pub fn plan_toc_links(
         if !trimmed.is_empty() {
             exact_label_map
                 .entry(trimmed.to_owned())
+                .and_modify(|p| *p = 0)
                 .or_insert(phys_page);
             lower_label_map
                 .entry(trimmed.to_ascii_lowercase())
+                .and_modify(|p| *p = 0)
                 .or_insert(phys_page);
         }
     }
@@ -1454,22 +1642,49 @@ pub fn plan_toc_links(
         .filter(|e| e.printed_page_num.is_some() && e.printed_page_is_roman)
         .count();
 
-    for entry in &entries {
+    for (entry, key) in entries.iter().zip(&keys) {
         let Some(printed_num) = entry.printed_page_num else {
             continue;
         };
-        let best = body_candidates
-            .iter()
-            .filter(|c| {
-                c.page > entry.page
-                    || (c.page == entry.page
-                        && regions.get(&entry.page).is_some_and(|r| !r.full_page))
-            })
-            .map(|c| (*c, title_match_score(&entry.title, &c.text)))
-            .filter(|(_, score)| *score >= 0.85)
-            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if segmented && !entry.printed_page_is_roman {
+            continue;
+        }
+        let eligible = |c: &Candidate| {
+            c.page > entry.page
+                || (c.page == entry.page && regions.get(&entry.page).is_some_and(|r| !r.full_page))
+        };
+        // Duplicated titles on different pages cannot vote for an offset.
+        let mut best = None;
+        let mut tied = false;
+        let mut consider = |c: &Candidate, score: f64| {
+            if c.extra.contains_key("toc_source_page") || score < 0.85 || !eligible(c) {
+                return;
+            }
+            match best {
+                Some((_, s)) if score < s => {}
+                Some((page, s)) if score == s => {
+                    tied |= page != c.page;
+                }
+                _ => {
+                    best = Some((c.page, score));
+                    tied = false;
+                }
+            }
+        };
+        if let Some(hits) = exact.get(key.full.as_str()).filter(|_| key.full.len() >= 3) {
+            for c in hits {
+                consider(c, 1.);
+            }
+        } else {
+            for (c, other) in &body_candidates {
+                consider(c, key.score(other));
+            }
+        }
+        if tied {
+            continue;
+        }
         if let Some((cand, score)) = best {
-            let offset = cand.page as i64 - printed_num as i64;
+            let offset = cand as i64 - printed_num as i64;
             if entry.printed_page_is_roman {
                 roman_votes.push(offset);
                 roman_scored_votes.push((offset, score));
@@ -1484,7 +1699,13 @@ pub fn plan_toc_links(
     let mut heading_roman_offset =
         learn_mode_offset(&roman_votes, if roman_entry_count <= 3 { 1 } else { 2 });
     let (folio_arabic_offset, folio_roman_offset) = learn_folio_offsets(lines, &regions);
+    let folio_arabic_offset = if let [run] = arabic_ranges.as_slice() {
+        Some(i64::from(run.physical_first) - i64::from(run.printed_first))
+    } else {
+        folio_arabic_offset
+    };
     let (arabic_offset, arabic_from_folio) = match heading_arabic_offset {
+        _ if conflicting => (None, false),
         Some(off) => (Some(off), false),
         None => (folio_arabic_offset, folio_arabic_offset.is_some()),
     };
@@ -1544,13 +1765,13 @@ pub fn plan_toc_links(
                 continue;
             };
             let expected = num as i64 + off;
-            if (label_page as i64 - expected).abs() <= 1 {
+            if label_page as i64 == expected {
                 agree += 1;
             } else {
                 disagree += 1;
             }
         }
-        disagree == 0 || agree >= disagree
+        disagree == 0 || agree > disagree
     };
     let arabic_labels_valid = page_labels_trustworthy(false, arabic_offset);
     let roman_labels_valid = page_labels_trustworthy(true, roman_offset);
@@ -1558,7 +1779,7 @@ pub fn plan_toc_links(
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
 
-    for entry in &entries {
+    for (order, (entry, key)) in entries.iter().zip(&keys).enumerate() {
         // Step 1: Determine expected physical page from /PageLabels or learned offset.
         let mut expected_page: Option<(u32, &'static str)> = None;
         let use_page_labels = match (
@@ -1569,7 +1790,21 @@ pub fn plan_toc_links(
             (true, true) => roman_labels_valid,
             (false, _) => true,
         };
-        if use_page_labels
+        if segmented
+            && !entry.printed_page_is_roman
+            && let Some(n) = entry.printed_page_num
+        {
+            let Some(page) = arabic_ranges.iter().find_map(|r| r.physical(n)) else {
+                unresolved.push(UnresolvedTocEntry {
+                    source_page: entry.page,
+                    title: entry.title.clone(),
+                    printed_page: entry.printed_page.clone(),
+                    reason: "printed page outside verified folio ranges".into(),
+                });
+                continue;
+            };
+            expected_page = Some((page, "folio_range"));
+        } else if use_page_labels
             && let Some(raw_label) = &entry.printed_page
             && let Some(p) = label_lookup(raw_label)
         {
@@ -1599,7 +1834,17 @@ pub fn plan_toc_links(
             };
             if let Some(off) = offset {
                 let target = num as i64 + off;
-                if target >= 1 && target <= page_count as i64 {
+                if (1..=i64::from(page_count)).contains(&target)
+                    && !inspected.contains(&(target as u32))
+                {
+                    unresolved.push(UnresolvedTocEntry {
+                        source_page: entry.page,
+                        title: entry.title.clone(),
+                        printed_page: entry.printed_page.clone(),
+                        reason: format!("mapped page {target} is outside the inspected range"),
+                    });
+                    continue;
+                } else if target >= 1 && target <= page_count as i64 {
                     expected_page = Some((target as u32, source));
                 } else {
                     unresolved.push(UnresolvedTocEntry {
@@ -1615,17 +1860,42 @@ pub fn plan_toc_links(
 
         // Step 2: Try to resolve to an exact inferred body heading.
         if let Some((exp_page, map_source)) = expected_page {
-            let best_heading = body_candidates
-                .iter()
-                .filter(|c| {
-                    c.page == exp_page
-                        || (c.page.abs_diff(exp_page) == 1
-                            && title_match_score(&entry.title, &c.text) >= 0.92)
-                })
-                .map(|c| (*c, title_match_score(&entry.title, &c.text)))
-                .filter(|(_, score)| *score >= 0.75)
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-
+            // A corroborated contents row already names its precise anchor.
+            // Re-matching by text alone collapses repeated titles on the same page.
+            let source = entry_id(entry.page, order);
+            let anchored = pages.get(&exp_page).and_then(|list| {
+                list.iter()
+                    .find(|(c, _)| c.source_line_ids.first() == Some(&source))
+                    .map(|(c, _)| (*c, 1.0))
+            });
+            let best_heading = anchored.or_else(|| {
+                pages
+                    .get(&exp_page)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(c, _)| !c.extra.contains_key("toc_source_page"))
+                    .filter_map(|(c, other)| {
+                        let score = key.score(other);
+                        (score >= 0.75).then_some((*c, score))
+                    })
+                    .max_by(|(_, sa), (_, sb)| sa.total_cmp(sb))
+            });
+            // A stale TOC can be one page off even with valid labels. Use
+            // a nearby title only if the intended page has no match, the
+            // title is unique, and pagination has no gaps or resets.
+            let best_heading = best_heading.or_else(|| {
+                if segmented || conflicting || key.core.len() < 4 {
+                    return None;
+                }
+                let mut hits = body_candidates.iter().filter(|(c, other)| {
+                    c.role == "heading"
+                        && !c.extra.contains_key("toc_source_page")
+                        && key.core == other.core
+                });
+                let (c, other) = hits.next()?;
+                (hits.next().is_none() && c.page.abs_diff(exp_page) == 1)
+                    .then(|| (*c, key.score(other)))
+            });
             if let Some((cand, score)) = best_heading {
                 let top = cand.extra.get("top").and_then(|v| v.as_f64());
                 let page_h = cand.extra.get("page_height").and_then(|v| v.as_f64());
@@ -1688,10 +1958,10 @@ pub fn plan_toc_links(
             // No verified page map: allow unique high-confidence heading match only.
             let mut matches: Vec<(&Candidate, f64)> = body_candidates
                 .iter()
-                .filter(|c| {
+                .filter(|(c, _)| {
                     c.page != entry.page || regions.get(&entry.page).is_some_and(|r| !r.full_page)
                 })
-                .map(|c| (*c, title_match_score(&entry.title, &c.text)))
+                .map(|(c, other)| (*c, key.score(other)))
                 .filter(|(_, score)| *score >= 0.90)
                 .collect();
             matches.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1733,7 +2003,8 @@ pub fn plan_toc_links(
     TocLinkPlan {
         schema_version: "autotoc-toc-links-v1",
         toc_pages: regions.into_values().collect(),
-        arabic_page_offset: arabic_offset,
+        arabic_page_offset: if segmented { None } else { arabic_offset },
+        arabic_ranges,
         roman_page_offset: roman_offset,
         parsed_count: entries.len(),
         existing_links_count: 0,
@@ -2162,24 +2433,18 @@ pub fn inject_into_document(
         };
         let rotation = page_rotation(document, page_id);
 
-        // Read existing /Annots (supporting both direct array and indirect array reference).
-        let (annots_ref_id, mut existing_annots): (Option<ObjectId>, Vec<Object>) = {
-            let page_dict = document
-                .get_dictionary(page_id)
-                .map_err(|e| e.to_string())?;
-            match page_dict.get(b"Annots") {
-                Ok(Object::Array(arr)) => (None, arr.clone()),
-                Ok(Object::Reference(ref_id)) => {
-                    let arr = document
-                        .get_object(*ref_id)
-                        .ok()
-                        .and_then(|o| o.as_array().ok())
-                        .cloned()
-                        .unwrap_or_default();
-                    (Some(*ref_id), arr)
-                }
-                _ => (None, Vec::new()),
-            }
+        // An indirect array can be shared by several pages. Detach the
+        // edited page instead of changing annotations on siblings.
+        let mut existing_annots = match document
+            .get_dictionary(page_id)
+            .map_err(|e| e.to_string())?
+            .get(b"Annots")
+        {
+            Err(_) | Ok(Object::Null) => Vec::new(),
+            Ok(value) => resolve_object(document, value)
+                .and_then(|o| o.as_array().ok())
+                .cloned()
+                .ok_or_else(|| format!("invalid Annots array on PDF page {source_page}"))?,
         };
 
         let existing_link_rects: Vec<(usize, [f64; 4])> = existing_annots
@@ -2319,16 +2584,10 @@ pub fn inject_into_document(
         }
         existing_annots.extend(new_annot_refs);
 
-        if let Some(ref_id) = annots_ref_id {
-            document
-                .objects
-                .insert(ref_id, Object::Array(existing_annots));
-        } else {
-            document
-                .get_dictionary_mut(page_id)
-                .map_err(|e| e.to_string())?
-                .set("Annots", Object::Array(existing_annots));
-        }
+        document
+            .get_dictionary_mut(page_id)
+            .map_err(|e| e.to_string())?
+            .set("Annots", Object::Array(existing_annots));
     }
 
     Ok(report)
@@ -2351,6 +2610,7 @@ mod tests {
             font: "CMR10".into(),
             size: 10.0,
             ink_density: None,
+            ocr_layer: false,
         }
     }
 
@@ -2510,6 +2770,7 @@ mod tests {
         doc.trailer.set("Root", catalog_id);
 
         let plan = TocLinkPlan {
+            arabic_ranges: vec![],
             schema_version: "autotoc-toc-links-v1",
             toc_pages: vec![TocPageRegion {
                 page: 1,
@@ -2547,6 +2808,10 @@ mod tests {
             unresolved: vec![],
         };
 
+        let shared = doc.add_object(Object::Array(Vec::new()));
+        for page in [p1, p2] {
+            doc.get_dictionary_mut(page).unwrap().set("Annots", shared);
+        }
         let first_report = inject_into_document(
             &mut doc,
             &plan,
@@ -2554,6 +2819,13 @@ mod tests {
             TocLinkStyle::Hidden,
         )
         .unwrap();
+        assert!(
+            doc.get_object(shared)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(first_report.links_added, 1);
         assert_eq!(first_report.annotations_written, 1);
         assert_eq!(first_report.skipped_existing, 0);
@@ -2904,6 +3176,187 @@ mod tests {
             visual_top_to_xyz_destination_for_height(&doc, page_id, Some(192.0), Some(792.0));
         assert_eq!(pdfium_dest[3], Object::Real(606.0));
         assert_eq!(poppler_dest[3], Object::Real(606.0));
+    }
+
+    #[test]
+    fn maps_abbreviated_volume_and_refuses_removed_sections() {
+        let mut lines = vec![
+            raw(1, "Contents", 20., 150., 60.),
+            raw(1, "First Steps ........ 1", 20., 540., 90.),
+            raw(1, "Omitted Material ........ 6", 20., 540., 110.),
+            raw(1, "Final Section ........ 10", 20., 540., 130.),
+        ];
+        for (page, n) in [(2, 1), (3, 2), (4, 3), (5, 9), (6, 10), (7, 11)] {
+            lines.push(raw(page, &n.to_string(), 540., 553., 750.));
+        }
+        let labels = (1..=7).map(|p| (p, p.to_string())).collect();
+        let plan = plan_toc_links(&lines, &[], &labels, 7);
+        assert_eq!(plan.arabic_ranges.len(), 2);
+        assert_eq!(plan.arabic_page_offset, None);
+        assert_eq!(
+            plan.resolved
+                .iter()
+                .map(|l| l.target_page)
+                .collect::<Vec<_>>(),
+            [2, 6]
+        );
+        assert_eq!(plan.unresolved[0].printed_page.as_deref(), Some("6"));
+    }
+
+    #[test]
+    fn folios_allow_recto_only_runs_but_not_long_gaps_or_margin_counters() {
+        let mut lines = Vec::new();
+        for p in [3, 5, 7, 9, 11, 13, 17, 18, 19] {
+            lines.push(raw(p, &(p - 2).to_string(), 530., 550., 750.));
+        }
+        for p in 5..=7 {
+            lines.push(raw(p, &(p + 100).to_string(), 20., 40., 20.));
+        }
+        let ranges = folios::verified_ranges(&lines).unwrap();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].physical(4), Some(6));
+        assert_eq!(ranges[0].physical(12), None);
+        assert_eq!(ranges[1].physical(12), None);
+        assert_eq!(ranges[1].physical(15), Some(17));
+    }
+
+    #[test]
+    fn refuses_to_extrapolate_beyond_inspected_pages_or_through_numbering_resets() {
+        let mut lines = vec![
+            raw(1, "Contents", 20., 150., 60.),
+            raw(1, "First Steps ........ 1", 20., 540., 90.),
+            raw(1, "Next Topic ........ 2", 20., 540., 110.),
+            raw(1, "Final Section ........ 9", 20., 540., 130.),
+        ];
+        for p in 2..=4 {
+            lines.push(raw(p, &(p - 1).to_string(), 540., 553., 750.));
+        }
+        let partial = plan_toc_links_in_range(&lines, &[], &BTreeMap::new(), 20, 1..=4);
+        assert_eq!(partial.resolved.len(), 2);
+        assert_eq!(partial.unresolved.len(), 1);
+        assert!(partial.unresolved[0].reason.contains("inspected range"));
+        for p in 5..=7 {
+            lines.push(raw(p, &(p - 4).to_string(), 540., 553., 750.));
+        }
+        let labels = BTreeMap::from([(2, "1".to_owned()), (5, "1".to_owned())]);
+        let conflict = plan_toc_links(&lines, &[], &labels, 20);
+        assert_eq!(conflict.arabic_page_offset, None);
+        assert!(conflict.resolved.is_empty());
+        assert_eq!(conflict.unresolved.len(), 3);
+    }
+
+    #[test]
+    fn dense_contents_rows_keep_distinct_body_anchors_and_mark_page_only_destinations() {
+        let mut lines = vec![raw(1, "Contents", 20., 150., 35.)];
+        for (p, names) in [
+            (2, ["Opening", "Signals", "> Signals"]),
+            (3, ["Instruments", "RX", "> Hardware"]),
+            (4, ["Field Work", "Process", "> Reference"]),
+            (5, ["Conclusion", "Discussion", "> Unknown"]),
+        ] {
+            lines.push(raw(p, &(p - 1).to_string(), 520., 533., 750.));
+            for (index, title) in names.into_iter().enumerate() {
+                let mut entry = raw(
+                    1,
+                    &format!("{title} ........ {}", p - 1),
+                    20.,
+                    540.,
+                    80. + (p - 2) as f64 * 60. + index as f64 * 20.,
+                );
+                entry.size = if index == 0 { 14. } else { 10. };
+                lines.push(entry);
+                if title == "> Unknown" {
+                    continue;
+                }
+                let mut heading = raw(
+                    p,
+                    title.trim_start_matches("> "),
+                    40.,
+                    260.,
+                    110. + index as f64 * 120.,
+                );
+                heading.size = 20. - index as f64 * 2.;
+                lines.push(heading);
+            }
+        }
+        // A table on the same page mentions this word before both headings.
+        lines.insert(1, raw(2, "Signals", 50., 110., 70.));
+        let candidates = crate::infer::headings_for_ir(&lines);
+        let aligned: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.extra.contains_key("toc_source_page"))
+            .collect();
+        assert_eq!(
+            aligned.len(),
+            12,
+            "{:?}",
+            candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert_eq!(aligned[2].level, Some(3));
+        assert!(!aligned[1].has_uncertain_level());
+        assert_eq!(aligned[2].hierarchy_alternatives(), &[2, 3]);
+        assert!(aligned[2].has_uncertain_level());
+        assert!(aligned[2].confidence > aligned[2].hierarchy_confidence());
+        assert_eq!(aligned[11].confidence_tier, "low");
+        assert_eq!(aligned[11].extra["page_only"], true);
+        let plan = plan_toc_links(&lines, &candidates, &BTreeMap::new(), 5);
+        assert_eq!(plan.resolved.len(), 12);
+        assert_eq!(plan.resolved[1].target_top, Some(230.));
+        assert_eq!(plan.resolved[2].target_top, Some(350.));
+        assert_eq!(plan.resolved[4].target_top, Some(230.));
+        assert_eq!(plan.resolved[11].target_top, None);
+    }
+
+    #[test]
+    fn separates_credits_below_dense_contents_without_losing_a_small_final_entry() {
+        let mut lines = vec![raw(1, "Contents", 40., 145., 30.)];
+        for i in 1..=10 {
+            lines.push(raw(
+                1,
+                &format!("Heading {i} .... {i}"),
+                40.,
+                530.,
+                55. + 50. * i as f64,
+            ));
+        }
+        for (i, text) in ["24 East St", "North Press", "First published 2017"]
+            .iter()
+            .enumerate()
+        {
+            let mut line = raw(1, text, 180., 430., 615. + 16. * i as f64);
+            line.size = 6.;
+            lines.push(line);
+        }
+        let parse = |sample: &[RawLine]| extract_toc_entries(sample, &detect_toc_regions(sample));
+        let entries = parse(&lines);
+        assert_eq!(entries.len(), 10);
+        lines[13].text = "Index ........ 20".into();
+        let entries = parse(&lines);
+        assert_eq!(entries.last().unwrap().printed_page_num, Some(20));
+    }
+
+    #[test]
+    fn separates_three_folio_columns_and_cleans_broken_leaders() {
+        let mut lines = vec![raw(1, "Contents", 35., 200., 30.)];
+        for (col, x) in [30., 213., 396.].into_iter().enumerate() {
+            for row in 0..5 {
+                let folio = col * 5 + row + 1;
+                lines.push(raw(
+                    1,
+                    &format!("Section {folio} �������� {folio}"),
+                    x,
+                    x + 150.,
+                    90. + row as f64 * 14.,
+                ));
+            }
+        }
+        let entries = extract_toc_entries(&lines, &detect_toc_regions(&lines));
+        assert_eq!(entries.len(), 15);
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.title, format!("Section {}", i + 1));
+            assert_eq!(entry.printed_page_num, Some(i as u32 + 1));
+            assert!(entry.rects[0].x1 - entry.rects[0].x0 <= 151.);
+        }
     }
 
     #[test]

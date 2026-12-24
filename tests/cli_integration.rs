@@ -788,3 +788,286 @@ fn broken_pipe_exits_cleanly_without_panic() {
         "broken pipe must not panic, got stderr: {stderr}"
     );
 }
+
+#[test]
+fn text_in_nested_forms_uses_page_coordinates_and_counts_toward_the_guard() {
+    if PdfiumBackend::discover().is_none() {
+        return;
+    }
+    use lopdf::{Object, Stream};
+    let dir = temp_dir("nested-forms");
+    let input = dir.join("nested.pdf");
+    let mut pdf = PdfDocument::with_version("1.7");
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let inner = pdf.add_object(Stream::new(dictionary! {
+        "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(),0.into(),200.into(),100.into()],
+        "Resources" => dictionary! {"Font" => dictionary! {"F" => font}}
+    }, b"BT /F 10 Tf 10 20 Td (Inside) Tj ET".to_vec()));
+    let outer = pdf.add_object(Stream::new(dictionary! {
+        "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(),0.into(),240.into(),160.into()],
+        "Resources" => dictionary! {"XObject" => dictionary! {"Inner" => inner}}
+    }, b"q 1 0 0 1 20 30 cm /Inner Do Q".to_vec()));
+    let content = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F 9 Tf 30 750 Td (Header) Tj ET q 2 0 0 2 40 100 cm /Outer Do Q".to_vec(),
+    ));
+    let pages = pdf.new_object_id();
+    let page = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content,
+        "MediaBox" => vec![0.into(),0.into(),600.into(),800.into()],
+        "Resources" => dictionary! {"Font"=>dictionary!{"F"=>font},"XObject"=>dictionary!{"Outer"=>outer}}
+    });
+    pdf.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1
+        }),
+    );
+    let root = pdf.add_object(dictionary! {"Type"=>"Catalog", "Pages"=>pages});
+    pdf.trailer.set("Root", root);
+    pdf.save(&input).unwrap();
+
+    let args = ["extract", input.to_str().unwrap(), "--backend", "pdfium"];
+    let result = run_autotoc(&args, None);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let lines: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let line = &lines[1];
+    assert_eq!(line["text"], "Inside");
+    // Baseline in page coordinates is (100, 200), at 20 pt.
+    assert!(
+        (99.0..105.0).contains(&line["x0"].as_f64().unwrap()),
+        "{line}"
+    );
+    assert!(
+        (598.0..602.0).contains(&line["bottom"].as_f64().unwrap()),
+        "{line}"
+    );
+    assert_eq!(line["size"], 20.);
+    let failure = run_autotoc(&[&args[..], &["--max-lines", "1"]].concat(), None);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("memory guard"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dry_run_never_launches_ocr_and_failed_runs_clean_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("ocr");
+    let stub = dir.join("ocrmypdf");
+    let input = fixture("ocr_scan_raster.pdf");
+    let output = dir.join("out.pdf");
+    let marker = dir.join("started");
+    fs::write(&stub,b"#!/bin/sh\nfor arg do last=\"$arg\"; done\nprintf '%s' \"$last\" > \"$MARKER\"\nprintf partial > \"$last\"\nexit 17\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(autotoc_bin())
+            .env("PATH", &dir)
+            .env("MARKER", &marker)
+            .env("TMPDIR", &dir)
+            .arg("generate")
+            .arg(&input)
+            .arg("--output")
+            .arg(&output)
+            .args(["--ocr", "force", "--run-ocr", "--pages", "1", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let dry = invoke(&["--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(plan["ocr_plan"]["executed"], false);
+    assert!(!marker.exists() && !output.exists());
+    let result = invoke(&[]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("17"));
+    let intermediate = PathBuf::from(fs::read_to_string(marker).unwrap());
+    assert!(intermediate.starts_with(&dir));
+    assert!(!intermediate.parent().unwrap().exists());
+    assert!(!output.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preserve_is_byte_identical_and_merge_is_idempotent() {
+    let dir = temp_dir("preserve");
+    let source = fixture("printed_toc.pdf");
+    let original = fs::read(&source).unwrap();
+    for mode in ["--preserve-existing", "--merge-existing"] {
+        let output = dir.join(format!("{mode}.pdf"));
+        let result = run_autotoc(
+            &[
+                "generate",
+                source.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+                mode,
+                "--json",
+            ],
+            None,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["bookmarks_written"], 0);
+        assert_eq!(report["outline_preserved"], true);
+        assert_eq!(fs::read(&output).unwrap(), original);
+        if mode == "--merge-existing" {
+            let again = dir.join("again.pdf");
+            let result = run_autotoc(
+                &[
+                    "generate",
+                    output.to_str().unwrap(),
+                    "--output",
+                    again.to_str().unwrap(),
+                    mode,
+                    "--json",
+                ],
+                None,
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let repeated: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(repeated["bookmarks_written"], 0);
+            assert_eq!(fs::read(&output).unwrap(), fs::read(again).unwrap());
+        }
+    }
+    assert_eq!(fs::read(&source).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failure_to_stage_sidecar_leaves_no_pdf_and_signatures_block_rewrites() {
+    let dir = temp_dir("failure");
+    let source = fixture("printed_toc.pdf");
+    let output = dir.join("out.pdf");
+    let sidecar = dir.join("missing").join("out.jsonl");
+    let result = run_autotoc(
+        &[
+            "generate",
+            source.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--replace-existing",
+        ],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(!output.exists() && !sidecar.exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+    let mut pdf = PdfDocument::load(&source).unwrap();
+    let signature = pdf.add_object(dictionary! {
+        "Type"=>"Sig","ByteRange"=>vec![0.into(),20.into(),80.into(),100.into()],
+        "Contents"=>lopdf::Object::string_literal("placeholder")
+    });
+    pdf.catalog_mut()
+        .unwrap()
+        .set("Perms", dictionary! {"DocMDP"=>signature});
+    let signed = dir.join("signed.pdf");
+    pdf.save(&signed).unwrap();
+    let failure = run_autotoc(
+        &[
+            "generate",
+            signed.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--replace-existing",
+        ],
+        None,
+    );
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("signature"));
+    assert!(!output.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn review_follows_identical_bytes_and_refuses_a_stale_path() {
+    let dir = temp_dir("review");
+    let source = dir.join("book.pdf");
+    let moved = dir.join("moved book.pdf");
+    let out = dir.join("tagged.pdf");
+    fs::copy(fixture("two_column.pdf"), &source).unwrap();
+    let infer = run_autotoc(
+        &[
+            "infer",
+            source.to_str().unwrap(),
+            "--pages",
+            "all",
+            "--format",
+            "ir",
+        ],
+        None,
+    );
+    assert!(
+        infer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&infer.stderr)
+    );
+    let apply = |input: &Path, json: &[u8]| {
+        run_autotoc(
+            &[
+                "generate-from-ir",
+                "-",
+                input.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+                "--replace-existing",
+            ],
+            Some(json),
+        )
+    };
+    fs::rename(&source, &moved).unwrap();
+    fs::copy(fixture("printed_toc.pdf"), &source).unwrap();
+    let changed = apply(&source, &infer.stdout);
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("has changed"));
+    assert!(!out.exists());
+
+    let mut legacy: Value = serde_json::from_slice(&infer.stdout).unwrap();
+    let hash = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("source_sha256")
+        .unwrap();
+    assert_eq!(hash.as_str().unwrap().len(), 64);
+    let old = apply(&moved, &serde_json::to_vec(&legacy).unwrap());
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("does not match"));
+    assert!(!out.exists());
+
+    let result = apply(&moved, &infer.stdout);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        autotoc::outlines::read(&PdfDocument::load(&out).unwrap())
+            .unwrap()
+            .len(),
+        8
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

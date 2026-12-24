@@ -1,5 +1,15 @@
 use crate::ir::Candidate;
 
+/// Keep untrusted PDF and review text on a single terminal line. JSON and
+/// written bookmarks retain the original text.
+pub fn single_line(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.chars().any(char::is_control) {
+        value.replace(char::is_control, " ").into()
+    } else {
+        value.into()
+    }
+}
+
 pub fn tree(candidates: &[Candidate]) -> String {
     candidates
         .iter()
@@ -10,14 +20,29 @@ pub fn tree(candidates: &[Candidate]) -> String {
             } else {
                 " "
             };
+            let nesting = if item.has_uncertain_level() {
+                "  [check level]"
+            } else {
+                ""
+            };
             format!(
-                "{uncertain}{}{}  p. {}  {}",
+                "{uncertain}{}{}  p. {}  {}{nesting}",
                 "  ".repeat((level - 1) as usize),
-                item.text,
+                single_line(&item.text),
                 item.page,
-                item.confidence_tier
+                single_line(&item.confidence_tier)
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_human_titles_on_one_line() {
+        assert_eq!(single_line("π and β — §2"), "π and β — §2");
+        assert_eq!(single_line("alpha\n\x1bbeta\r"), "alpha  beta ");
+    }
 }

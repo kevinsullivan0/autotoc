@@ -4,6 +4,8 @@ use autotoc::{
     ir::{Candidate, Document},
     layout, ocr,
     outline_writer::{self, ExistingOutlineMode},
+    outlines,
+    output::Pending,
     page_labels,
     pdfium_extract::PdfiumBackend,
     policy, preview, sidecar,
@@ -16,7 +18,6 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    fs::OpenOptions,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU8, Ordering},
@@ -122,38 +123,71 @@ fn parse_cli() -> Cli {
 }
 
 #[derive(Parser)]
-#[command(version, about, styles = CLAP_STYLES)]
+#[command(version, about, styles = CLAP_STYLES, after_help = "\
+Try a read-only preview first
+  autotoc preview book.pdf --pages 1-20
+  autotoc generate book.pdf --toc-links --dry-run
+
+Write bookmarks to a new PDF
+  autotoc generate book.pdf --output book_tagged.pdf --sidecar book.jsonl
+
+Use 'autotoc <COMMAND> --help' for options. OCR requires explicit authorization.")]
 struct Cli {
-    /// Color terminal output; JSON and redirected output remain plain in auto mode.
+    /// Control terminal colors. Auto leaves redirected output plain.
     #[arg(long, global = true, value_enum, default_value = "auto")]
     color: OutputColor,
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default, PartialEq)]
 struct PolicyArgs {
-    #[arg(long, default_value = "publisher")]
-    policy: String,
-    #[arg(long)]
+    /// Choose navigation. Defaults to publisher for PDFs and keeps saved IR selections when applicable.
+    #[arg(long,value_parser=["minimal","publisher","detailed","custom"])]
+    policy: Option<String>,
+    /// Limit visible depth after normalizing partial-page ranges (1 for roots only).
+    #[arg(long,value_parser=clap::value_parser!(u8).range(1..))]
     max_depth: Option<u8>,
+    /// Include a detected document title.
     #[arg(long)]
     include_title: bool,
+    /// Include a detected abstract.
     #[arg(long)]
     include_abstract: bool,
+    /// Bookmark the printed contents page independently of clickable rows.
     #[arg(long)]
     include_contents: bool,
+    /// Omit the References or Bibliography heading.
     #[arg(long)]
     exclude_references: bool,
+    /// Keep appendix headings and omit their subsections.
     #[arg(long)]
     exclude_appendix_details: bool,
+    /// Omit headings classified as unnumbered displays.
     #[arg(long)]
     exclude_unnumbered: bool,
 }
 
 impl PolicyArgs {
+    fn name(&self) -> &str {
+        self.policy.as_deref().unwrap_or("publisher")
+    }
+
+    /// Saved selections can include reviewed decisions. Recompute them only
+    /// when an explicit policy override is provided.
+    fn select_ir<'a>(
+        &'a self,
+        document: &'a Document,
+    ) -> Result<(&'a str, Vec<Candidate>), String> {
+        if self == &Self::default() {
+            Ok((&document.policy, policy::reviewed(&document.candidates)))
+        } else {
+            Ok((self.name(), self.select(&document.raw_candidates)?))
+        }
+    }
+
     fn resolve(&self) -> Result<(policy::Policy, policy::Options), String> {
-        let selected = policy::Policy::parse(&self.policy)?;
+        let selected = policy::Policy::parse(self.name())?;
         let mut options = policy::Options::defaults(selected);
         options.max_depth = self.max_depth;
         options.include_title |= self.include_title;
@@ -183,27 +217,35 @@ enum Command {
     /// Extract raw visual lines and geometry as JSON.
     Extract {
         input_pdf: PathBuf,
+        /// One-based PDF pages to analyze, e.g. 5, 1-10, 10-, or all.
         #[arg(long, default_value = "1-10")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
+        /// Render low-resolution pages with PDFium to measure ink inside text boxes.
         #[arg(long)]
         visual_evidence: bool,
     },
     /// Infer heading candidates without modifying the PDF.
     Infer {
         input_pdf: PathBuf,
+        /// One-based PDF pages to analyze, e.g. 5, 1-10, 10-, or all.
         #[arg(long, default_value = "1-10")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
+        /// Render low-resolution pages with PDFium to measure ink inside text boxes.
         #[arg(long)]
         visual_evidence: bool,
-        /// Output format: json (raw candidates), ir (autotoc-ir-v1), tree, or jsonl sidecar.
+        /// Choose raw candidates (json), reusable review data (ir), a tree, or a JSONL sidecar.
         #[arg(long, value_enum, default_value = "json")]
         format: InferFormat,
         /// Apply navigation policy when emitting --format json (ir, tree, and jsonl always apply policy).
@@ -218,29 +260,37 @@ enum Command {
         /// Page range to extract (e.g. 1-30, 5, or all). Defaults to all pages.
         #[arg(long, default_value = "all")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
+        /// Emit a JSON plan with rectangles or a readable list of destinations and misses.
         #[arg(long, value_enum, default_value = "json")]
         format: TocLinksFormat,
     },
     /// Report PDFium image, figure, form, table, and sidebar regions.
     Layout {
         input_pdf: PathBuf,
+        /// One-based PDF pages to analyze, e.g. 5, 1-10, 10-, or all.
         #[arg(long, default_value = "1-10")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
     },
     /// Emit primary and alternate reading-order sequences.
     ReadingOrder {
         input_pdf: PathBuf,
+        /// One-based PDF pages to analyze, e.g. 5, 1-10, 10-, or all.
         #[arg(long, default_value = "1-10")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
     },
     /// Validate an autotoc-ir-v1 JSON document (use - to read from stdin).
@@ -252,16 +302,19 @@ enum Command {
         /// Page range when previewing a PDF directly (e.g. 1-20 or all).
         #[arg(long, default_value = "1-20")]
         pages: String,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
+        /// Render low-resolution pages with PDFium to measure ink inside text boxes.
         #[arg(long)]
         visual_evidence: bool,
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Apply a navigation policy to an existing IR document (use - to read from stdin).
+    /// Recompute navigation from raw IR detections (publisher by default, - for stdin).
     Policy {
         ir_json: PathBuf,
         #[command(flatten)]
@@ -270,49 +323,59 @@ enum Command {
     /// Write a JSONL navigation sidecar from existing IR (use - for stdin input or stdout output).
     Sidecar {
         ir_json: PathBuf,
+        /// New JSONL file or - for stdout.
         #[arg(long)]
         output: PathBuf,
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Inject bookmarks from an existing IR document (use - to read IR from stdin).
+    /// Apply reviewed bookmarks to the matching source PDF (use - for stdin IR).
     GenerateFromIr {
         ir_json: PathBuf,
         input_pdf: PathBuf,
+        /// New PDF path. Existing files are never overwritten.
         #[arg(long)]
         output: PathBuf,
         #[command(flatten)]
         policy: PolicyArgs,
+        /// Replace existing bookmarks in the output copy.
         #[arg(long)]
         replace_existing: bool,
+        /// Keep the original bookmarks if present.
         #[arg(long)]
         preserve_existing: bool,
+        /// Keep existing bookmarks and add missing headings.
         #[arg(long)]
         merge_existing: bool,
     },
     /// Infer structure and write a new PDF with bookmarks and optional clickable in-page TOC links.
     Generate {
         input_pdf: PathBuf,
+        /// New PDF path. Defaults to <input>_tagged.pdf next to the source.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Analyze 5, 1-10, 10-, or all (default). The output retains every page.
         #[arg(long)]
         pages: Option<String>,
         #[command(flatten)]
         policy: PolicyArgs,
+        /// Replace existing bookmarks in the output copy.
         #[arg(long)]
         replace_existing: bool,
+        /// Keep the original bookmarks if present.
         #[arg(long)]
         preserve_existing: bool,
+        /// Keep existing bookmarks and add missing headings.
         #[arg(long)]
         merge_existing: bool,
-        /// Add clickable hyperref-style link annotations to the in-page Table of Contents.
+        /// Make resolvable printed contents entries clickable.
         #[arg(long)]
         toc_links: bool,
-        /// How to handle existing link annotations on TOC pages: add-missing (default) or replace.
-        #[arg(long, default_value = "add-missing")]
+        /// Preserve existing links or replace links overlapping the resolved rows.
+        #[arg(long, default_value = "add-missing", value_parser = ["add-missing","replace"])]
         toc_link_mode: String,
-        /// Visual style for added TOC links: hidden (default), box, or underline.
-        #[arg(long, default_value = "hidden")]
+        /// Set the appearance of new clickable rows.
+        #[arg(long, default_value = "hidden", value_parser = ["hidden","box","underline"])]
         toc_link_style: String,
         /// Plan bookmarks and TOC links without writing any output PDF or sidecar file.
         #[arg(long)]
@@ -323,30 +386,31 @@ enum Command {
         /// Write a JSONL navigation sidecar (use - to write JSONL to stdout).
         #[arg(long)]
         sidecar: Option<PathBuf>,
-        #[arg(long, default_value = "never")]
+        /// Plan OCR for textless scans (auto) or the entire selected range (force).
+        #[arg(long, default_value = "never", value_parser=["never","auto","force"])]
         ocr: String,
+        /// Authorize local OCRmyPDF for up to 50 target pages. Ignored by --dry-run.
         #[arg(long)]
         run_ocr: bool,
-        #[arg(long, default_value_t = 300)]
+        /// Maximum time to wait for OCRmyPDF in seconds.
+        #[arg(long, default_value_t = 300, value_parser=clap::value_parser!(u64).range(1..))]
         ocr_timeout: u64,
-        #[arg(long, default_value_t = 2048)]
+        /// Limit the temporary OCR output PDF in MiB.
+        #[arg(long, default_value_t = 2048, value_parser=clap::value_parser!(u64).range(1..))]
         ocr_max_temp_mib: u64,
-        #[arg(long, default_value_t = 1)]
+        /// OCR worker count from 1 to 8. Digital extraction is unaffected.
+        #[arg(long, default_value_t = 1, value_parser=clap::value_parser!(u8).range(1..=8))]
         ocr_jobs: u8,
+        /// Stop extraction after this many visual lines.
         #[arg(long, default_value_t = 1_000_000)]
         max_lines: usize,
-        #[arg(long, default_value = "auto")]
+        /// Auto tries PDFium first, then Poppler's pdftohtml.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "pdfium", "poppler"])]
         backend: String,
+        /// Render low-resolution pages with PDFium to measure ink inside text boxes.
         #[arg(long)]
         visual_evidence: bool,
     },
-}
-
-#[derive(Serialize)]
-struct ExistingOutlineItem {
-    title: String,
-    page: usize,
-    level: usize,
 }
 
 #[derive(Serialize)]
@@ -355,13 +419,14 @@ struct Inspection {
     version: String,
     page_count: usize,
     encrypted: bool,
+    has_signature: bool,
     has_outline: bool,
     outline_count: usize,
     has_struct_tree: bool,
     page_labels: BTreeMap<u32, String>,
     pdfium_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    outline: Option<Vec<ExistingOutlineItem>>,
+    outline: Option<Vec<outlines::Entry>>,
 }
 
 #[derive(Serialize)]
@@ -391,7 +456,13 @@ struct GenerateSummary {
     pages: [u32; 2],
     policy: String,
     bookmarks_planned: usize,
+    selected_count: usize,
+    low_confidence_count: usize,
+    ambiguous_level_count: usize,
+    page_only_count: usize,
     bookmarks_written: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ocr_pages: Vec<u32>,
     outline_preserved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     sidecar: Option<String>,
@@ -405,21 +476,12 @@ struct GenerateSummary {
 struct TocLinkPlanSummary {
     toc_pages: Vec<u32>,
     arabic_page_offset: Option<i64>,
+    arabic_ranges: Vec<autotoc::folios::FolioRange>,
     roman_page_offset: Option<i64>,
     parsed_count: usize,
     resolved_count: usize,
     existing_links_count: usize,
     unresolved_count: usize,
-}
-
-struct TemporaryPath(Option<PathBuf>);
-
-impl Drop for TemporaryPath {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 fn read_ir(path: &Path) -> Result<Document, String> {
@@ -432,16 +494,71 @@ fn read_ir(path: &Path) -> Result<Document, String> {
     } else {
         fs::read_to_string(path).map_err(|error| error.to_string())?
     };
-    serde_json::from_str(&text).map_err(|error| error.to_string())
+    let document: Document =
+        serde_json::from_str(&text).map_err(|error| format!("invalid IR JSON: {error}"))?;
+    let errors = validate::document(&document);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(document)
+}
+
+/// Compute the review fingerprint over the same bytes parsed for metadata.
+/// Other commands avoid the hash entirely.
+fn load_for_review(input: &Path) -> Result<(PdfDocument, String), String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
+    let pdf = PdfDocument::load_mem(&bytes).map_err(|e| format!("cannot read PDF: {e}"))?;
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(&bytes) {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok((pdf, hex))
+}
+
+fn reviewed_source(document: &Document, input: &Path) -> Result<PdfDocument, String> {
+    if let Some(expected) = document.extra.get("source_sha256") {
+        let (pdf, actual) = load_for_review(input)?;
+        if expected.as_str() != Some(&actual) {
+            return Err("IR source PDF has changed or does not match. Run infer again before applying this review".into());
+        }
+        return Ok(pdf);
+    }
+    // Older Rust and Python producers have a path but no fingerprint.
+    if Path::new(&document.pdf) != input
+        && !matches!((Path::new(&document.pdf).canonicalize(),input.canonicalize()), (Ok(a),Ok(b)) if a==b)
+    {
+        return Err("IR source PDF does not match input PDF".into());
+    }
+    PdfDocument::load(input).map_err(|error| error.to_string())
 }
 
 fn pdf_page_count(input: &Path) -> Result<u32, String> {
     let pdf = PdfDocument::load(input).map_err(|error| error.to_string())?;
+    page_count(&pdf)
+}
+
+fn page_count(pdf: &PdfDocument) -> Result<u32, String> {
     let count = pdf.get_pages().len() as u32;
     if count == 0 {
         return Err("PDF has 0 pages".into());
     }
     Ok(count)
+}
+
+/// Serialize large extraction/IR results directly to a buffered pipe.
+/// Early closure by consumers such as head is a successful handoff.
+fn json_stdout(value: &impl Serialize) -> Result<(), String> {
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let result = serde_json::to_writer_pretty(&mut output, value)
+        .map_err(io::Error::from)
+        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.flush());
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.to_string()),
+        _ => Ok(()),
+    }
 }
 
 fn println_stdout(text: &str) -> Result<(), String> {
@@ -524,10 +641,19 @@ fn extract_pdf(
     max_lines: usize,
 ) -> Result<Vec<autotoc::extract::RawLine>, String> {
     let poppler = || {
-        PopplerBackend {
+        let result = PopplerBackend {
             max_lines: Some(max_lines),
         }
-        .extract(input, first, last)
+        .extract(input, first, last);
+        if result.is_err()
+            && let Ok(count) = pdf_page_count(input)
+            && first > count
+        {
+            return Err(format!(
+                "requested start page {first}, but the PDF has {count} pages"
+            ));
+        }
+        result
     };
     match backend {
         "poppler" => poppler(),
@@ -551,7 +677,10 @@ fn extract_pdf(
                 {
                     Ok(lines) => Ok(lines),
                     Err(error) => {
-                        if error.contains("but the PDF has") {
+                        if error.contains("but the PDF has")
+                            || error.contains("memory guard")
+                            || error.contains("nesting limit")
+                        {
                             return Err(error);
                         }
                         eprintln!(
@@ -594,9 +723,14 @@ fn default_output(input: &Path) -> PathBuf {
     input.with_file_name(format!("{stem}_tagged.pdf"))
 }
 
-fn write_sidecar(output: &Path, candidates: &[Candidate], policy_name: &str) -> Result<(), String> {
-    let records = sidecar::records(candidates, policy_name);
+fn write_sidecar(
+    output: &Path,
+    candidates: &[Candidate],
+    policy_name: &str,
+    last_page: u32,
+) -> Result<(), String> {
     if output == Path::new("-") {
+        let records = sidecar::records_through(candidates, policy_name, last_page);
         let mut stdout = io::stdout().lock();
         for record in records {
             let line = serde_json::to_string(&record).map_err(|error| error.to_string())?;
@@ -609,20 +743,25 @@ fn write_sidecar(output: &Path, candidates: &[Candidate], policy_name: &str) -> 
         }
         return Ok(());
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|error| format!("refusing to overwrite {}: {error}", output.display()))?;
-    for record in records {
-        serde_json::to_writer(&mut file, &record).map_err(|error| error.to_string())?;
-        file.write_all(b"\n").map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    stage_sidecar(output, candidates, policy_name, last_page)?.publish()
 }
 
-fn add_page_labels(candidates: &mut [Candidate], pdf: &PdfDocument) -> Result<(), String> {
-    let labels = page_labels::labels(pdf)?;
+fn stage_sidecar(
+    output: &Path,
+    candidates: &[Candidate],
+    policy_name: &str,
+    last_page: u32,
+) -> Result<Pending, String> {
+    Pending::stage(output, |file| {
+        for record in sidecar::records_through(candidates, policy_name, last_page) {
+            serde_json::to_writer(&mut *file, &record).map_err(|error| error.to_string())?;
+            file.write_all(b"\n").map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+fn add_page_labels(candidates: &mut [Candidate], labels: &BTreeMap<u32, String>) {
     for candidate in candidates {
         if let Some(label) = labels.get(&candidate.page) {
             candidate.extra.insert(
@@ -631,7 +770,6 @@ fn add_page_labels(candidates: &mut [Candidate], pdf: &PdfDocument) -> Result<()
             );
         }
     }
-    Ok(())
 }
 
 fn build_ir_document(
@@ -644,7 +782,7 @@ fn build_ir_document(
     runtime_seconds: f64,
 ) -> Result<Document, String> {
     let (first, last) = pages;
-    let (_, options) = policy_args.resolve()?;
+    let (active_policy, options) = policy_args.resolve()?;
     let toc_regions = toc_links::detect_toc_regions(lines);
     let mut page_roles = serde_json::Map::new();
     for p in first..=last {
@@ -675,9 +813,6 @@ fn build_ir_document(
         }),
     );
     extra.insert("page_roles".into(), serde_json::Value::Object(page_roles));
-    extra.insert("page_templates".into(), serde_json::json!({}));
-    extra.insert("regions".into(), serde_json::json!([]));
-    extra.insert("review".into(), serde_json::json!([]));
     extra.insert(
         "performance".into(),
         serde_json::json!({
@@ -686,18 +821,21 @@ fn build_ir_document(
         }),
     );
 
-    Ok(Document {
+    let mut document = Document {
         schema_version: "autotoc-ir-v1".into(),
         pdf: input_pdf.to_string_lossy().into_owned(),
         pages: [first, last],
-        policy: policy_args.policy.clone(),
+        policy: policy_args.name().to_owned(),
         words: vec![],
         style_runs: vec![],
         multiline_blocks: vec![],
         candidates: selected_candidates,
         raw_candidates,
         extra,
-    })
+    };
+    document.add_layout_metadata(lines);
+    document.add_review_metadata(active_policy, &options);
+    Ok(document)
 }
 
 fn existing_mode(
@@ -736,27 +874,17 @@ fn run() -> Result<(), String> {
             let has_struct_tree = catalog
                 .and_then(|c| c.get(b"StructTreeRoot").ok())
                 .is_some();
-            let toc_items: Vec<ExistingOutlineItem> = if has_outline {
-                pdf.get_toc()
-                    .map(|toc| {
-                        toc.toc
-                            .into_iter()
-                            .map(|item| ExistingOutlineItem {
-                                title: item.title,
-                                page: item.page,
-                                level: item.level,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
+            let toc_items = if pdf.is_encrypted() {
                 Vec::new()
+            } else {
+                outlines::read(&pdf)?
             };
             let inspection = Inspection {
                 pdf: input_pdf.to_string_lossy().into_owned(),
                 version: pdf.version.clone(),
                 page_count: pdf.get_pages().len(),
-                encrypted: pdf.is_encrypted(),
+                encrypted: pdf.is_encrypted() || pdf.was_encrypted(),
+                has_signature: outline_writer::has_signature(&pdf),
                 has_outline,
                 outline_count: toc_items.len(),
                 has_struct_tree,
@@ -764,9 +892,7 @@ fn run() -> Result<(), String> {
                 pdfium_available: PdfiumBackend::discover().is_some(),
                 outline: outline.then_some(toc_items),
             };
-            println_stdout(
-                &serde_json::to_string_pretty(&inspection).map_err(|error| error.to_string())?,
-            )?;
+            json_stdout(&inspection)?;
             Ok(())
         }
         Command::Extract {
@@ -781,9 +907,7 @@ fn run() -> Result<(), String> {
             if visual_evidence {
                 add_visual_evidence(&input_pdf, &mut lines, &backend)?;
             }
-            println_stdout(
-                &serde_json::to_string_pretty(&lines).map_err(|error| error.to_string())?,
-            )?;
+            json_stdout(&lines)?;
             Ok(())
         }
         Command::Infer {
@@ -797,51 +921,69 @@ fn run() -> Result<(), String> {
             policy: policy_args,
         } => {
             let started = Instant::now();
-            let (first, last) = resolve_page_range_for_pdf(&pages, &input_pdf)?;
+            // IR and machine-readable selections need page labels and a
+            // bounded range, even for --pages all. Parse this metadata once
+            // and release the PDF before starting text extraction.
+            let mut source_sha256 = None;
+            let ((first, last), labels) = if matches!(format, InferFormat::Ir | InferFormat::Jsonl)
+                || (format == InferFormat::Json && apply_policy)
+            {
+                let pdf = if format == InferFormat::Ir {
+                    let (pdf, digest) = load_for_review(&input_pdf)?;
+                    source_sha256 = Some(digest);
+                    pdf
+                } else {
+                    PdfDocument::load(&input_pdf)
+                        .map_err(|e| format!("cannot read PDF metadata: {e}"))?
+                };
+                let count = page_count(&pdf)?;
+                (
+                    parse_page_range(&pages, Some(count))?,
+                    page_labels::labels(&pdf)?,
+                )
+            } else {
+                (
+                    resolve_page_range_for_pdf(&pages, &input_pdf)?,
+                    BTreeMap::new(),
+                )
+            };
             let mut lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             if visual_evidence {
                 add_visual_evidence(&input_pdf, &mut lines, &backend)?;
             }
-            let candidates = infer::headings(&lines);
+            let candidates = if matches!(format, InferFormat::Ir) {
+                infer::headings_for_ir(&lines)
+            } else {
+                infer::headings(&lines)
+            };
             match format {
                 InferFormat::Json => {
                     let output = if apply_policy {
                         let mut selected = policy_args.select(&candidates)?;
-                        if let Ok(pdf) = PdfDocument::load(&input_pdf) {
-                            add_page_labels(&mut selected, &pdf)?;
-                        }
+                        add_page_labels(&mut selected, &labels);
                         selected
                     } else {
                         candidates
                     };
-                    println_stdout(
-                        &serde_json::to_string_pretty(&output)
-                            .map_err(|error| error.to_string())?,
-                    )?;
+                    json_stdout(&output)?;
                 }
                 InferFormat::Ir => {
-                    let mut selected = policy_args.select(&candidates)?;
-                    let mut effective_last = last;
-                    if let Ok(pdf) = PdfDocument::load(&input_pdf) {
-                        add_page_labels(&mut selected, &pdf)?;
-                        let page_count = pdf.get_pages().len() as u32;
-                        if page_count > 0 {
-                            effective_last = effective_last.min(page_count);
-                        }
-                    }
-                    let document = build_ir_document(
+                    let mut candidates = candidates;
+                    add_page_labels(&mut candidates, &labels);
+                    let selected = policy_args.select(&candidates)?;
+                    let mut document = build_ir_document(
                         &input_pdf,
-                        (first, effective_last),
+                        (first, last),
                         &lines,
                         candidates,
                         selected,
                         &policy_args,
                         started.elapsed().as_secs_f64(),
                     )?;
-                    println_stdout(
-                        &serde_json::to_string_pretty(&document)
-                            .map_err(|error| error.to_string())?,
-                    )?;
+                    if let Some(digest) = source_sha256 {
+                        document.extra.insert("source_sha256".into(), digest.into());
+                    }
+                    json_stdout(&document)?;
                 }
                 InferFormat::Tree => {
                     let selected = policy_args.select(&candidates)?;
@@ -849,10 +991,8 @@ fn run() -> Result<(), String> {
                 }
                 InferFormat::Jsonl => {
                     let mut selected = policy_args.select(&candidates)?;
-                    if let Ok(pdf) = PdfDocument::load(&input_pdf) {
-                        add_page_labels(&mut selected, &pdf)?;
-                    }
-                    write_sidecar(Path::new("-"), &selected, &policy_args.policy)?;
+                    add_page_labels(&mut selected, &labels);
+                    write_sidecar(Path::new("-"), &selected, policy_args.name(), last)?;
                 }
             }
             Ok(())
@@ -865,22 +1005,29 @@ fn run() -> Result<(), String> {
             format,
         } => {
             let pdf = PdfDocument::load(&input_pdf).map_err(|error| error.to_string())?;
-            let page_count = pdf.get_pages().len() as u32;
+            let page_count = page_count(&pdf)?;
             let (first, last) = parse_page_range(&pages, Some(page_count))?;
             let lines = extract_pdf(&input_pdf, first, last, &backend, max_lines)?;
             let candidates = infer::headings(&lines);
             let labels = page_labels::labels(&pdf)?;
-            let mut plan = toc_links::plan_toc_links(&lines, &candidates, &labels, page_count);
+            let mut plan = toc_links::plan_toc_links_in_range(
+                &lines,
+                &candidates,
+                &labels,
+                page_count,
+                first..=last,
+            );
             toc_links::annotate_existing_links(&pdf, &mut plan);
             match format {
                 TocLinksFormat::Json => {
-                    println_stdout(
-                        &serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?,
-                    )?;
+                    json_stdout(&plan)?;
                 }
                 TocLinksFormat::Summary => {
                     use std::fmt::Write as _;
                     let mut out = String::new();
+                    let offset = |value: Option<i64>| {
+                        value.map_or_else(|| "unknown".to_owned(), |n| format!("{n:+}"))
+                    };
                     let pages_list: Vec<String> =
                         plan.toc_pages.iter().map(|r| r.page.to_string()).collect();
                     let _ = writeln!(
@@ -894,7 +1041,7 @@ fn run() -> Result<(), String> {
                     );
                     let _ = writeln!(
                         out,
-                        "Parsed: {} | Resolved: {} ({} already linked, {} missing) | Unresolved: {} | Offsets: arabic={:?}, roman={:?}",
+                        "Parsed: {} | Resolved: {} ({} already linked, {} missing) | Unresolved: {} | Offsets: Arabic {}, Roman {}",
                         plan.parsed_count,
                         plan.resolved.len(),
                         plan.existing_links_count,
@@ -902,9 +1049,16 @@ fn run() -> Result<(), String> {
                             .len()
                             .saturating_sub(plan.existing_links_count),
                         plan.unresolved.len(),
-                        plan.arabic_page_offset,
-                        plan.roman_page_offset
+                        offset(plan.arabic_page_offset),
+                        offset(plan.roman_page_offset)
                     );
+                    for range in &plan.arabic_ranges {
+                        let _ = writeln!(
+                            out,
+                            "  Printed {}–{} starts at PDF page {}",
+                            range.printed_first, range.printed_last, range.physical_first
+                        );
+                    }
                     for link in &plan.resolved {
                         let status = if link.already_linked {
                             format!("{}, existing", link.resolution)
@@ -914,14 +1068,19 @@ fn run() -> Result<(), String> {
                         let _ = writeln!(
                             out,
                             "  p.{:<3} -> p.{:<3} [{}] {}",
-                            link.source_page, link.target_page, status, link.title
+                            link.source_page,
+                            link.target_page,
+                            status,
+                            preview::single_line(&link.title)
                         );
                     }
                     for miss in &plan.unresolved {
                         let _ = writeln!(
                             out,
                             "  ? p.{:<3} ({}) {}",
-                            miss.source_page, miss.reason, miss.title
+                            miss.source_page,
+                            miss.reason,
+                            preview::single_line(&miss.title)
                         );
                     }
                     println_stdout(out.trim_end_matches('\n'))?;
@@ -944,9 +1103,7 @@ fn run() -> Result<(), String> {
             };
             let lines = backend.extract(&input_pdf, first, last)?;
             let regions = backend.analyze_regions(&input_pdf, first, last, &lines)?;
-            println_stdout(
-                &serde_json::to_string_pretty(&regions).map_err(|error| error.to_string())?,
-            )?;
+            json_stdout(&regions)?;
             Ok(())
         }
         Command::ReadingOrder {
@@ -997,19 +1154,12 @@ fn run() -> Result<(), String> {
                     .map(|alternative| vec![ids(alternative)])
                     .unwrap_or_default(),
             };
-            println_stdout(
-                &serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?,
-            )?;
+            json_stdout(&report)?;
             Ok(())
         }
         Command::Validate { ir_json } => {
-            let errors = validate::document(&read_ir(&ir_json)?);
-            if errors.is_empty() {
-                println_stdout("valid autotoc-ir-v1")?;
-                Ok(())
-            } else {
-                Err(errors.join("\n"))
-            }
+            read_ir(&ir_json)?;
+            println_stdout("valid autotoc-ir-v1")
         }
         Command::Preview {
             input,
@@ -1035,7 +1185,8 @@ fn run() -> Result<(), String> {
                 println_stdout(&styled_preview(&preview::tree(&selected)))?;
             } else {
                 let document = read_ir(&input)?;
-                println_stdout(&styled_preview(&preview::tree(&document.candidates)))?;
+                let (_, selected) = policy_args.select_ir(&document)?;
+                println_stdout(&styled_preview(&preview::tree(&selected)))?;
             }
             Ok(())
         }
@@ -1044,13 +1195,8 @@ fn run() -> Result<(), String> {
             policy: policy_args,
         } => {
             let document = read_ir(&ir_json)?;
-            let mut selected = policy_args.select(&document.raw_candidates)?;
-            if let Ok(pdf) = PdfDocument::load(&document.pdf) {
-                add_page_labels(&mut selected, &pdf)?;
-            }
-            println_stdout(
-                &serde_json::to_string_pretty(&selected).map_err(|error| error.to_string())?,
-            )?;
+            let selected = policy_args.select(&document.raw_candidates)?;
+            json_stdout(&selected)?;
             Ok(())
         }
         Command::Sidecar {
@@ -1062,11 +1208,8 @@ fn run() -> Result<(), String> {
                 return Err("output must differ from input".into());
             }
             let document = read_ir(&ir_json)?;
-            let mut selected = policy_args.select(&document.raw_candidates)?;
-            if let Ok(pdf) = PdfDocument::load(&document.pdf) {
-                add_page_labels(&mut selected, &pdf)?;
-            }
-            write_sidecar(&output, &selected, &policy_args.policy)?;
+            let (name, selected) = policy_args.select_ir(&document)?;
+            write_sidecar(&output, &selected, name, document.pages[1])?;
             if output != Path::new("-") {
                 println_stdout(&format!(
                     "{} {}",
@@ -1086,12 +1229,14 @@ fn run() -> Result<(), String> {
             merge_existing,
         } => {
             let document = read_ir(&ir_json)?;
-            if document.pdf != input_pdf.to_string_lossy() {
-                return Err("IR source PDF does not match input PDF".into());
+            let pdf = reviewed_source(&document, &input_pdf)?;
+            let (_, selected) = policy_args.select_ir(&document)?;
+            if document.pages[1] as usize > pdf.get_pages().len() {
+                return Err("IR page range extends beyond the source PDF".into());
             }
-            let mut selected = policy_args.select(&document.raw_candidates)?;
-            let pdf = PdfDocument::load(&input_pdf).map_err(|error| error.to_string())?;
-            add_page_labels(&mut selected, &pdf)?;
+            if selected.is_empty() && !preserve_existing {
+                return Err("no headings selected from IR".into());
+            }
             outline_writer::inject_with_toc_links(
                 &input_pdf,
                 &output,
@@ -1130,6 +1275,7 @@ fn run() -> Result<(), String> {
             backend,
             visual_evidence,
         } => {
+            policy_args.resolve()?;
             let link_mode = TocLinkMode::parse(&toc_link_mode)?;
             let link_style = TocLinkStyle::parse(&toc_link_style)?;
             let outline_mode = existing_mode(replace_existing, preserve_existing, merge_existing)?;
@@ -1137,7 +1283,7 @@ fn run() -> Result<(), String> {
             if input_pdf == output {
                 return Err("output must differ from input PDF".into());
             }
-            if output.exists() {
+            if output.symlink_metadata().is_ok() {
                 return Err(format!("refusing to overwrite {}", output.display()));
             }
             if let Some(sidecar) = &sidecar_path
@@ -1146,7 +1292,7 @@ fn run() -> Result<(), String> {
                 if sidecar == &input_pdf || sidecar == &output {
                     return Err("sidecar output must differ from input and output PDF".into());
                 }
-                if sidecar.exists() {
+                if sidecar.symlink_metadata().is_ok() {
                     return Err(format!("refusing to overwrite {}", sidecar.display()));
                 }
             }
@@ -1165,77 +1311,97 @@ fn run() -> Result<(), String> {
                         .into(),
                 );
             }
-            let page_count = pdf.get_pages().len() as u32;
+            let preserve = has_outline && outline_mode == ExistingOutlineMode::Preserve;
+            if !preserve || add_toc_links {
+                outline_writer::rewrite_allowed(&pdf)?;
+            }
+            let page_count = page_count(&pdf)?;
             let (first, last) = match pages {
                 Some(value) => parse_page_range(&value, Some(page_count))?,
                 None => (1, page_count),
             };
             let ocr_mode = ocr::Mode::parse(&ocr_name)?;
+            if run_ocr && ocr_mode == ocr::Mode::Never {
+                return Err("--run-ocr requires --ocr auto or --ocr force".into());
+            }
             let initial_lines = if ocr_mode == ocr::Mode::Force {
                 Vec::new()
             } else {
                 extract_pdf(&input_pdf, first, last, &backend, max_lines)?
             };
-            let need_ocr = ocr_mode == ocr::Mode::Force
-                || (ocr_mode == ocr::Mode::Auto && initial_lines.is_empty());
-            if need_ocr && last - first + 1 > 50 {
-                return Err(
-                    "OCR is limited to 50 pages per run; use --pages to authorize a bounded range"
-                        .into(),
-                );
-            }
-            let mut temporary = TemporaryPath(None);
-            let mut evidence_pdf = input_pdf.clone();
-            let mut lines = if need_ocr {
-                let intermediate = output.with_extension("autotoc-ocr.pdf");
-                let preview = ocr::command_preview(
-                    &input_pdf,
-                    &intermediate,
-                    first,
-                    last,
-                    ocr_mode,
-                    ocr_jobs,
-                );
-                if !run_ocr {
+            let ocr_pages = ocr::target_pages(&pdf, ocr_mode, first, last, &initial_lines)?;
+            let evidence = if !ocr_pages.is_empty() {
+                let options = ocr::RunOptions {
+                    pages: &ocr_pages,
+                    mode: ocr_mode,
+                    timeout: std::time::Duration::from_secs(ocr_timeout),
+                    max_output_bytes: ocr_max_temp_mib.saturating_mul(1024 * 1024),
+                    jobs: ocr_jobs,
+                };
+                options.validate()?;
+                if !run_ocr || dry_run {
+                    let preview = ocr::command_preview(
+                        &input_pdf,
+                        Path::new("<temporary>/evidence.pdf"),
+                        &ocr_pages,
+                        ocr_mode,
+                        ocr_jobs,
+                    );
+                    if dry_run {
+                        return if json_output {
+                            let plan = serde_json::json!({
+                                "schema_version":"autotoc-generate-v1","input_pdf":input_pdf,
+                                "output_pdf":output,"dry_run":true,"pages":[first,last],"policy":policy_args.name(),
+                                "bookmarks_planned":null,"bookmarks_written":0,"outline_preserved":preserve,
+                                "ocr_plan":{"executed":false,"command_preview":preview, "estimated_page_count":ocr_pages.len(),"target_pages":ocr_pages}
+                            });
+                            json_stdout(&plan)
+                        } else {
+                            println_stdout(&format!(
+                                "dry-run requires OCR before headings can be planned. No OCR executed.\n{}",
+                                preview.join(" ")
+                            ))
+                        };
+                    }
                     return Err(format!(
                         "OCR required but not authorized; review and rerun with --run-ocr:\n{}",
                         preview.join(" ")
                     ));
                 }
-                let path = ocr::run(
-                    &input_pdf,
-                    &intermediate,
-                    ocr::RunOptions {
-                        first,
-                        last,
-                        mode: ocr_mode,
-                        timeout: std::time::Duration::from_secs(ocr_timeout),
-                        max_output_bytes: ocr_max_temp_mib.saturating_mul(1024 * 1024),
-                        jobs: ocr_jobs,
-                    },
-                )?;
-                temporary.0 = Some(path.clone());
-                evidence_pdf = path.clone();
-                extract_pdf(&path, first, last, &backend, max_lines)?
+                Some(ocr::run(&input_pdf, options)?)
+            } else {
+                None
+            };
+            let mut lines = if let Some(intermediate) = &evidence {
+                if pdf_page_count(intermediate.path())? != page_count {
+                    return Err(
+                        "OCR changed the source page count; cannot map evidence safely".into(),
+                    );
+                }
+                extract_pdf(intermediate.path(), first, last, &backend, max_lines)?
             } else {
                 initial_lines
             };
             if visual_evidence {
-                add_visual_evidence(&evidence_pdf, &mut lines, &backend)?;
+                add_visual_evidence(
+                    evidence.as_ref().map_or(&input_pdf, |e| e.path()),
+                    &mut lines,
+                    &backend,
+                )?;
             }
+            drop(evidence);
             let detected = infer::headings(&lines);
             let mut selected = policy_args.select(&detected)?;
             let labels = page_labels::labels(&pdf)?;
-            for candidate in &mut selected {
-                if let Some(label) = labels.get(&candidate.page) {
-                    candidate.extra.insert(
-                        "page_label".into(),
-                        serde_json::Value::String(label.clone()),
-                    );
-                }
-            }
+            add_page_labels(&mut selected, &labels);
             let toc_plan = add_toc_links.then(|| {
-                let mut plan = toc_links::plan_toc_links(&lines, &detected, &labels, page_count);
+                let mut plan = toc_links::plan_toc_links_in_range(
+                    &lines,
+                    &detected,
+                    &labels,
+                    page_count,
+                    first..=last,
+                );
                 toc_links::annotate_existing_links(&pdf, &mut plan);
                 plan
             });
@@ -1250,7 +1416,10 @@ fn run() -> Result<(), String> {
             let has_resolved_toc_links = toc_plan
                 .as_ref()
                 .is_some_and(|plan| !plan.resolved.is_empty());
-            if selected.is_empty() && !has_resolved_toc_links {
+            if selected.is_empty() && !has_resolved_toc_links && !preserve {
+                if lines.is_empty() && ocr_mode == ocr::Mode::Never {
+                    return Err("no text extracted in this range. For scans, preview a short range with --ocr auto --dry-run".into());
+                }
                 return Err(
                     "no headings selected and no TOC links resolved; refusing to write an unchanged PDF"
                         .into(),
@@ -1260,6 +1429,7 @@ fn run() -> Result<(), String> {
             let toc_plan_summary = toc_plan.as_ref().map(|plan| TocLinkPlanSummary {
                 toc_pages: plan.toc_pages.iter().map(|r| r.page).collect(),
                 arabic_page_offset: plan.arabic_page_offset,
+                arabic_ranges: plan.arabic_ranges.clone(),
                 roman_page_offset: plan.roman_page_offset,
                 parsed_count: plan.parsed_count,
                 resolved_count: plan.resolved.len(),
@@ -1267,83 +1437,74 @@ fn run() -> Result<(), String> {
                 unresolved_count: plan.unresolved.len(),
             });
 
-            if dry_run {
-                if json_output {
-                    let summary = GenerateSummary {
-                        schema_version: "autotoc-generate-v1",
-                        input_pdf: input_pdf.to_string_lossy().into_owned(),
-                        output_pdf: output.to_string_lossy().into_owned(),
-                        dry_run: true,
-                        pages: [first, last],
-                        policy: policy_args.policy.clone(),
-                        bookmarks_planned: selected.len(),
-                        bookmarks_written: 0,
-                        outline_preserved: has_outline
-                            && outline_mode == ExistingOutlineMode::Preserve,
-                        sidecar: sidecar_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        toc_links: None,
-                        toc_link_plan: toc_plan_summary,
-                    };
-                    println_stdout(
-                        &serde_json::to_string_pretty(&summary)
-                            .map_err(|error| error.to_string())?,
-                    )?;
+            let (planned, write_report) = if dry_run {
+                let planned = if preserve {
+                    0
                 } else {
-                    if !selected.is_empty() {
-                        println_stdout(&styled_preview(&preview::tree(&selected)))?;
+                    outlines::Plan::new(&pdf, &selected, has_outline && merge_existing)?.additions
+                };
+                (
+                    planned,
+                    outline_writer::WriteReport {
+                        outline_preserved: has_outline && planned == 0,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let staged_sidecar = sidecar_path
+                    .as_deref()
+                    .filter(|p| *p != Path::new("-"))
+                    .map(|p| stage_sidecar(p, &selected, policy_args.name(), last))
+                    .transpose()?;
+                let write_report = outline_writer::inject_with_toc_links(
+                    &input_pdf,
+                    &output,
+                    &selected,
+                    outline_mode,
+                    Some(pdf),
+                    toc_plan.as_ref().map(|plan| (plan, link_mode, link_style)),
+                )?;
+
+                if let Some(path) = &sidecar_path {
+                    if let Some(staged) = staged_sidecar {
+                        staged.publish().map_err(|e| {
+                            format!("PDF saved to {}, sidecar failed: {e}", output.display())
+                        })?;
+                    } else {
+                        write_sidecar(path, &selected, policy_args.name(), last)?;
                     }
-                    if let Some(summary) = &toc_plan_summary {
+                    if !json_output && path != Path::new("-") {
                         println_stdout(&format!(
-                            "{} TOC links planned: {} resolved ({} already linked), {} unresolved across pages {:?}",
-                            paint("dry-run:", "36;1", false),
-                            summary.resolved_count,
-                            summary.existing_links_count,
-                            summary.unresolved_count,
-                            summary.toc_pages
+                            "{} {}",
+                            paint("saved", "32;1", false),
+                            path.display()
                         ))?;
                     }
-                    println_stdout(&format!(
-                        "{} would write {} ({} bookmarks)",
-                        paint("dry-run:", "36;1", false),
-                        output.display(),
-                        selected.len()
-                    ))?;
                 }
-                return Ok(());
-            }
 
-            let write_report = outline_writer::inject_with_toc_links(
-                &input_pdf,
-                &output,
-                &selected,
-                outline_mode,
-                Some(pdf),
-                toc_plan.as_ref().map(|plan| (plan, link_mode, link_style)),
-            )?;
-
-            if let Some(path) = &sidecar_path {
-                write_sidecar(path, &selected, &policy_args.policy)?;
-                if !json_output && path != Path::new("-") {
-                    println_stdout(&format!(
-                        "{} {}",
-                        paint("saved", "32;1", false),
-                        path.display()
-                    ))?;
-                }
-            }
-
+                (write_report.bookmarks_written, write_report)
+            };
             if json_output {
                 let summary = GenerateSummary {
                     schema_version: "autotoc-generate-v1",
                     input_pdf: input_pdf.to_string_lossy().into_owned(),
                     output_pdf: output.to_string_lossy().into_owned(),
-                    dry_run: false,
+                    dry_run,
                     pages: [first, last],
-                    policy: policy_args.policy.clone(),
-                    bookmarks_planned: selected.len(),
+                    policy: policy_args.name().to_owned(),
+                    bookmarks_planned: planned,
+                    selected_count: selected.len(),
+                    low_confidence_count: selected
+                        .iter()
+                        .filter(|c| c.confidence_tier == "low")
+                        .count(),
+                    ambiguous_level_count: selected
+                        .iter()
+                        .filter(|c| c.has_uncertain_level())
+                        .count(),
+                    page_only_count: selected.iter().filter(|c| c.is_page_only()).count(),
                     bookmarks_written: write_report.bookmarks_written,
+                    ocr_pages,
                     outline_preserved: write_report.outline_preserved,
                     sidecar: sidecar_path
                         .as_ref()
@@ -1351,11 +1512,29 @@ fn run() -> Result<(), String> {
                     toc_links: write_report.toc_links,
                     toc_link_plan: toc_plan_summary,
                 };
-                println_stdout(
-                    &serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?,
-                )?;
+                json_stdout(&summary)?;
+            } else if dry_run {
+                if !preserve && !selected.is_empty() {
+                    println_stdout(&styled_preview(&preview::tree(&selected)))?;
+                }
+                if let Some(summary) = &toc_plan_summary {
+                    println_stdout(&format!(
+                        "{} TOC links planned: {} resolved ({} already linked), {} unresolved across pages {:?}",
+                        paint("dry-run:", "36;1", false),
+                        summary.resolved_count,
+                        summary.existing_links_count,
+                        summary.unresolved_count,
+                        summary.toc_pages
+                    ))?;
+                }
+                println_stdout(&format!(
+                    "{} would write {} ({})",
+                    paint("dry-run:", "36;1", false),
+                    output.display(),
+                    outline_summary(planned, has_outline, outline_mode)
+                ))?;
             } else if sidecar_path.as_deref() != Some(Path::new("-")) {
-                if !selected.is_empty() {
+                if !preserve && !selected.is_empty() {
                     println_stdout(&styled_preview(&preview::tree(&selected)))?;
                 }
                 if let Some(link_report) = &write_report.toc_links {
@@ -1369,13 +1548,24 @@ fn run() -> Result<(), String> {
                     ))?;
                 }
                 println_stdout(&format!(
-                    "{} {}",
+                    "{} {} ({})",
                     paint("saved", "32;1", false),
-                    output.display()
+                    output.display(),
+                    outline_summary(planned, has_outline, outline_mode)
                 ))?;
             }
             Ok(())
         }
+    }
+}
+
+fn outline_summary(count: usize, had_outline: bool, mode: ExistingOutlineMode) -> String {
+    let unit = if count == 1 { "bookmark" } else { "bookmarks" };
+    match (had_outline, mode) {
+        (true, ExistingOutlineMode::Preserve) => "existing bookmarks preserved".into(),
+        (true, ExistingOutlineMode::Merge) => format!("{count} new {unit} merged"),
+        (true, ExistingOutlineMode::Replace) => format!("{count} replacement {unit}"),
+        _ => format!("{count} {unit}"),
     }
 }
 

@@ -1,9 +1,11 @@
 use crate::extract::RawLine;
+use std::collections::BTreeSet;
 
 #[derive(Debug)]
 pub struct ReadingOrder<'a> {
     pub lines: Vec<&'a RawLine>,
     pub ambiguous: bool,
+    pub ambiguous_pages: BTreeSet<u32>,
     pub alternate: Option<Vec<&'a RawLine>>,
 }
 
@@ -120,18 +122,89 @@ fn partition<'a>(lines: Vec<&'a RawLine>, depth: usize, ambiguous: &mut bool) ->
     result
 }
 
+/// Spanning footers can hide an otherwise uninterrupted column gutter.
+/// Only peel off marginal spans when substantial text supports both columns.
+struct Columns<'a> {
+    ordered: Vec<&'a RawLine>,
+    gutter: [f64; 2],
+}
+
+fn continuous_columns<'a>(page: &[&'a RawLine]) -> Option<Columns<'a>> {
+    if page.len() < 12 {
+        return None;
+    }
+    let center = page[0].page_width * 0.5;
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut header = Vec::new();
+    let mut footer = Vec::new();
+    let mut left_edge = 0.0_f64;
+    let mut right_edge = page[0].page_width;
+    for &line in page {
+        let folio = line.text.trim().parse::<u32>().is_ok() && line.size <= line.page_height * 0.02;
+        if folio && line.top > line.page_height * 0.9 {
+            footer.push(line);
+        } else if folio && line.bottom < line.page_height * 0.1 {
+            header.push(line);
+        } else if line.x1 <= center {
+            left_edge = left_edge.max(line.x1);
+            left.push(line);
+        } else if line.x0 >= center {
+            right_edge = right_edge.min(line.x0);
+            right.push(line);
+        } else if line.bottom < line.page_height * 0.25 {
+            header.push(line);
+        } else if line.top > line.page_height * 0.8 {
+            footer.push(line);
+        } else {
+            return None;
+        }
+    }
+    if right_edge - left_edge < page[0].page_width * 0.012 {
+        return None;
+    }
+    for column in [&left, &right] {
+        if column
+            .iter()
+            .filter(|l| l.x1 - l.x0 > l.page_width * 0.25)
+            .count()
+            < 5
+        {
+            return None;
+        }
+    }
+    for group in [&mut header, &mut left, &mut right, &mut footer] {
+        group.sort_by(|a, b| a.top.total_cmp(&b.top).then_with(|| a.x0.total_cmp(&b.x0)));
+    }
+    let start = left.first()?.top.min(right.first()?.top);
+    let end = left.last()?.bottom.max(right.last()?.bottom);
+    if header.iter().any(|l| l.bottom > start)
+        || footer.iter().any(|l| l.top < end)
+        || left.last()?.bottom <= right.first()?.top
+        || right.last()?.bottom <= left.first()?.top
+    {
+        return None;
+    }
+    header.extend(left);
+    header.extend(right);
+    header.extend(footer);
+    Some(Columns {
+        ordered: header,
+        gutter: [left_edge, right_edge],
+    })
+}
+
+/// Reuse the reading-order decision for the interchange report. A negative
+/// result is an undivided page, not evidence of an empty right column.
+pub(crate) fn gutter(page: &[RawLine]) -> Option<[f64; 2]> {
+    continuous_columns(&page.iter().collect::<Vec<_>>()).map(|c| c.gutter)
+}
+
 pub fn reading_order(lines: &[RawLine]) -> ReadingOrder<'_> {
     let mut pages: Vec<_> = lines.iter().collect();
     pages.sort_by_key(|line| line.page);
-    let mut row_major = pages.clone();
-    row_major.sort_by(|left, right| {
-        left.page
-            .cmp(&right.page)
-            .then_with(|| left.top.total_cmp(&right.top))
-            .then_with(|| left.x0.total_cmp(&right.x0))
-    });
     let mut result = Vec::with_capacity(lines.len());
-    let mut ambiguous = false;
+    let mut ambiguous_pages = BTreeSet::new();
     let mut start = 0;
     while start < pages.len() {
         let page = pages[start].page;
@@ -140,17 +213,38 @@ pub fn reading_order(lines: &[RawLine]) -> ReadingOrder<'_> {
             .position(|line| line.page != page)
             .map(|offset| start + offset)
             .unwrap_or(pages.len());
-        result.extend(partition(pages[start..end].to_vec(), 0, &mut ambiguous));
+        let group = &pages[start..end];
+        let mut ambiguous = false;
+        result.extend(
+            continuous_columns(group)
+                .map(|c| c.ordered)
+                .unwrap_or_else(|| partition(group.to_vec(), 0, &mut ambiguous)),
+        );
+        if ambiguous {
+            ambiguous_pages.insert(page);
+        }
         start = end;
     }
-    let alternate = ambiguous.then_some(row_major).filter(|alternative| {
-        alternative
-            .iter()
-            .zip(&result)
-            .any(|(left, right)| !std::ptr::eq(*left, *right))
-    });
+    let ambiguous = !ambiguous_pages.is_empty();
+    let alternate = ambiguous
+        .then(|| {
+            pages.sort_by(|left, right| {
+                left.page
+                    .cmp(&right.page)
+                    .then_with(|| left.top.total_cmp(&right.top))
+                    .then_with(|| left.x0.total_cmp(&right.x0))
+            });
+            pages
+        })
+        .filter(|alternative| {
+            alternative
+                .iter()
+                .zip(&result)
+                .any(|(left, right)| !std::ptr::eq(*left, *right))
+        });
     ReadingOrder {
         lines: result,
+        ambiguous_pages,
         ambiguous,
         alternate,
     }
@@ -173,6 +267,7 @@ mod tests {
             font: "Body".into(),
             size: 10.0,
             ink_density: None,
+            ocr_layer: false,
         }
     }
 
@@ -194,6 +289,24 @@ mod tests {
             texts,
             ["heading", "left one", "left two", "right one", "right two"]
         );
+    }
+
+    #[test]
+    fn spanning_footer_does_not_invert_parent_and_child_across_columns() {
+        let mut input = vec![
+            line("journal footer", 50., 754., 420.),
+            line("3", 542., 755., 8.),
+        ];
+        for i in 0..6 {
+            input.push(line("right", 312., 110. + i as f64 * 100., 230.));
+            input.push(line("left", 57., 120. + i as f64 * 100., 230.));
+        }
+        let result = reading_order(&input);
+        assert_eq!(gutter(&input), Some([287., 312.]));
+        assert!(result.lines[..6].iter().all(|l| l.text == "left"));
+        assert!(result.lines[6..12].iter().all(|l| l.text == "right"));
+        assert_eq!(result.lines[12].text, "journal footer");
+        assert_eq!(result.lines[13].text, "3");
     }
 
     #[test]
