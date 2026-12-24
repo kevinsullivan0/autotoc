@@ -51,5 +51,29 @@ else
     mv "$partial" "$path"
 fi
 
-tar -xzf "$path" -C "$destination"
+# A concurrent CLI may be loading the library. Extract to the same
+# filesystem and rename only complete, changed files into place. The
+# verified archives contain plain files and directories with simple names.
+stage=$(mktemp -d "$destination/.unpack-XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+tar -xzf "$path" -C "$stage"
+test -s "$stage/lib/libpdfium.dylib"
+(
+    cd "$stage"
+    find . -mindepth 1 -print | while IFS= read -r entry; do
+        target="$destination/$entry"
+        if [ -L "$target" ]; then
+            printf 'refusing to replace symlink %s\n' "$target" >&2
+            exit 1
+        fi
+        if [ -d "$entry" ]; then
+            mkdir -p "$target"
+        elif [ ! -f "$entry" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+            printf 'expected a regular file at %s\n' "$target" >&2
+            exit 1
+        elif ! cmp -s "$entry" "$target"; then
+            mv -f "$entry" "$target"
+        fi
+    done
+)
 printf '%s\n' "$destination/lib/libpdfium.dylib"
